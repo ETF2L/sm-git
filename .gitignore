@@ -1,12 +1,10 @@
-# Never tracked: Claude's working files, ADRs, deploy scripts and reports
+# Never tracked: Claude's working files, deploy scripts and reports
 .claude/
-**/docs/adr/
 HANDOVER.md
 PLAN.md
 depl.sh
 depl.pl
 build.sh
-CONTEXT.md
 extension/compile_flags.txt
 extension/fetch-lsp-deps.sh
 .cache/

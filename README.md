@@ -168,27 +168,6 @@ smrunner test test_git_admin.smx --extensions <dist>/extensions --plugin git-adm
 
 `smrunner` loads the x86 extension, `smrunner64` the x64 one.
 
-## Layout
-
-| Path | What |
-|---|---|
-| `extension/src/repo.*` | Everything git, on libgit2. |
-| `extension/src/root.*` | The names below the root (repositories, clone temps, removals) and the walk through it. |
-| `extension/src/watches.*` | The watches' schedule and which watched refs moved. |
-| `extension/src/remote.*` | Parses URLs and paths. |
-| `extension/src/config.*` | The settings. |
-| `extension/src/worker.*` | The worker thread. |
-| `extension/src/serverlog.*` | What the workers have to log. |
-| `extension/src/extension.*`, `extension/src/natives.cpp` | The SourceMod layer. Everything above knows no SourceMod. |
-| `extension/tests/` | Unit tests. |
-| `tests/` | The SourcePawn tests for smrunner. |
-| `extension/tools/contend.cpp` | Clones or fetches one repository into a root, to run several at once on one root. |
-| `scripting/` | `include/git.inc` and `git-admin.sp`. |
-| `configs/git.cfg` | The settings with their defaults. |
-| `deps/` | The pinned sources of libgit2, Mbed TLS, the CA bundle and CMake (`deps.json`), their download (`fetch.py`) and build (`build-deps.sh`). |
-| `docs/` | The documentation. |
-| `LICENSE.txt`, `licenses/` | The license and the GPL texts. |
-
 ## AI disclosure
 
 AI helped build this project. If that bothers you, no hard feelings - this project is just not for you.
