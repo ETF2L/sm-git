@@ -34,7 +34,7 @@ public Plugin myinfo = {
 	name = "git-admin",
 	author = "ETF2L Contributors, Dave",
 	description = "Admin command of the git extension",
-	version = "1.0.0",
+	version = "1.1.0",
 	url = "https://github.com/etf2l/sm-git"
 };
 
