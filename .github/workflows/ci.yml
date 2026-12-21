@@ -276,7 +276,7 @@ jobs:
       - name: Compile the plugin
         run: |
           curl -fsSL -o sourcemod.zip "$SOURCEMOD_DROP_WINDOWS"
-          mkdir sm && unzip -q sourcemod.zip -d sm
+          7z x -bso0 -osm sourcemod.zip
           scripting=sm/addons/sourcemod/scripting
           "$scripting/spcomp.exe" -i "$scripting/include" -i git/scripting/include -E \
             git/scripting/git-admin.sp -o git-admin.smx
