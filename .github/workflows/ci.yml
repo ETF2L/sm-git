@@ -1,21 +1,22 @@
 # Copyright 2026 ETF2L Contributors, Dave
 #
-# Builds sm-git for Linux (x86 and x86_64) on every push, pull request and
-# manual run: Mbed TLS and libgit2 from the sources deps/deps.json pins
-# (cached), with the CMake it pins, through deps/build-deps.sh; the
-# extension and its unit tests against a pinned SourceMod commit, the tests
-# on both architectures, the check of the binaries' exports and glibc
-# version, and the git-admin plugin with the spcomp of a pinned SourceMod
-# build. It packs an archive laid out like a game folder, with the settings
-# as configs/git.cfg.example so that unpacking it never overwrites a
-# server's own git.cfg, and runs the SourcePawn tests (tests/) against the
-# packed extension and git-admin plugin under smrunner (sm-runner's setup and
-# test actions), with both runners; they clone this repository from GitHub.
-# For a pushed v* tag it also publishes the archive as a GitHub release,
-# after checking that the tag matches SMEXT_CONF_VERSION in
-# extension/src/smsdk_config.h. A separate job checks the SourcePawn files in
-# scripting/ and tests/ with pawncritic and pawntidy --check (sourcepawn-tools'
-# SourcePawn Lint action).
+# Builds sm-git for Linux and Windows (x86 and x86_64 each) on every push,
+# pull request and manual run: Mbed TLS and libgit2 from the sources
+# deps/deps.json pins (cached), with the CMake it pins, through
+# deps/build-deps.sh (clang on Linux, MSVC on Windows); the extension and its
+# unit tests against a pinned SourceMod commit, the tests on both
+# architectures, the check of the binaries' exports (and on Linux their glibc
+# version), and the git-admin plugin with the spcomp of a pinned SourceMod
+# build. Each job packs an archive laid out like a game folder, with the
+# settings as configs/git.cfg.example so that unpacking it never overwrites a
+# server's own git.cfg. The Linux job runs the SourcePawn tests (tests/)
+# against its packed extension and git-admin plugin under smrunner (sm-runner's
+# setup and test actions, Linux only), with both runners; they clone this
+# repository from GitHub. For a pushed v* tag, once both builds passed, it
+# publishes both archives as a GitHub release, after checking that the tag
+# matches SMEXT_CONF_VERSION in extension/src/smsdk_config.h. A separate job
+# checks the SourcePawn files in scripting/ and tests/ with pawncritic and
+# pawntidy --check (sourcepawn-tools' SourcePawn Lint action).
 
 name: CI
 
@@ -28,8 +29,9 @@ env:
   # The SourceMod commit (on 1.12-dev) the extension builds against, pinned
   # like the libraries, so that a release is reproducible from its tag.
   SOURCEMOD_COMMIT: 3808e21eb842d8598cc8351a341dcbe661d21b58
-  # The SourceMod build whose spcomp compiles the plugin.
+  # The SourceMod build whose spcomp compiles the plugin, for each system.
   SOURCEMOD_DROP: https://sm.alliedmods.net/smdrop/1.12/sourcemod-1.12.0-git7260-linux.tar.gz
+  SOURCEMOD_DROP_WINDOWS: https://sm.alliedmods.net/smdrop/1.12/sourcemod-1.12.0-git7260-windows.zip
   # The extension's binaries may require at most this glibc version.
   MAX_GLIBC: '2.35'
 
@@ -86,7 +88,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: deps
-          key: deps-${{ hashFiles('git/deps/**') }}
+          key: deps-linux-${{ hashFiles('git/deps/**') }}
 
       - name: Fetch the pinned sources
         run: python -I git/deps/fetch.py deps/src
@@ -193,10 +195,123 @@ jobs:
           path: sm-git-*-linux.tar.gz
           if-no-files-found: error
 
+  build-windows:
+    name: Build (windows)
+    runs-on: windows-2022
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          path: git
+
+      - name: Checkout SourceMod
+        uses: actions/checkout@v4
+        with:
+          repository: alliedmodders/sourcemod
+          ref: ${{ env.SOURCEMOD_COMMIT }}
+          path: sourcemod
+          submodules: recursive
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Cache the libraries
+        id: cache-deps
+        uses: actions/cache@v4
+        with:
+          path: deps
+          key: deps-windows-${{ hashFiles('git/deps/**') }}
+
+      - name: Fetch the pinned sources
+        run: python -I git/deps/fetch.py deps/src
+
+      - name: Build the libraries
+        if: steps.cache-deps.outputs.cache-hit != 'true'
+        run: |
+          export PATH="$PWD/deps/src/cmake/bin:$PATH"
+          for arch in x86 x86_64; do
+            git/deps/build-deps.sh "$arch" deps/src "deps/$arch"
+          done
+
+      - name: Install AMBuild
+        run: pip install git+https://github.com/alliedmodders/ambuild
+
+      # AMBuild finds MSVC through vswhere and sets it up per architecture.
+      - name: Build
+        run: |
+          mkdir -p build
+          cd build
+          python ../git/extension/configure.py --enable-optimize --targets=x86,x86_64 --sm-path=../sourcemod \
+            --deps-path=../deps
+          ambuild
+
+      # The fixture scripts run in Git for Windows' bash, first on the PATH
+      # of this shell.
+      - name: Run the unit tests
+        run: |
+          for arch in x86 x86_64; do
+            echo "Unit tests for $arch:"
+            "build/tests/git-tests-$arch/windows-$arch/git-tests-$arch.exe" deps/src/ca-bundle.crt
+          done
+
+      - name: Check the binaries' exports
+        run: |
+          vswhere="/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe"
+          dumpbin=$("$vswhere" -latest -find 'VC/Tools/MSVC/**/bin/Hostx64/x64/dumpbin.exe' | head -1 | tr -d '\r')
+          for binary in build/git.ext/windows-*/git.ext.dll; do
+            exported=$("$dumpbin" -nologo -exports "$binary" \
+              | awk '$1 ~ /^[0-9]+$/ && $2 ~ /^[0-9A-F]+$/ && $3 ~ /^[0-9A-F]{8}$/ {print $4}' | sort | tr '\n' ' ')
+            if [ "$exported" != "GetSMExtAPI " ]; then
+              echo "::error::$binary exports $exported"
+              exit 1
+            fi
+          done
+
+      - name: Compile the plugin
+        run: |
+          curl -fsSL -o sourcemod.zip "$SOURCEMOD_DROP_WINDOWS"
+          mkdir sm && unzip -q sourcemod.zip -d sm
+          scripting=sm/addons/sourcemod/scripting
+          "$scripting/spcomp.exe" -i "$scripting/include" -i git/scripting/include -E \
+            git/scripting/git-admin.sp -o git-admin.smx
+
+      - name: Pack
+        run: |
+          label="${GITHUB_REF_NAME}"
+          [[ "$GITHUB_REF" == refs/tags/* ]] || label="${GITHUB_SHA::7}"
+          sm=stage/addons/sourcemod
+          mkdir -p "$sm/extensions/x64" "$sm/plugins" "$sm/configs/git" "$sm/scripting/include" "$sm/licenses/git"
+          cp build/git.ext/windows-x86/git.ext.dll "$sm/extensions/git.ext.dll"
+          cp build/git.ext/windows-x86_64/git.ext.dll "$sm/extensions/x64/git.ext.dll"
+          cp git-admin.smx "$sm/plugins/"
+          cp git/configs/git.cfg "$sm/configs/git.cfg.example"
+          cp deps/src/ca-bundle.crt "$sm/configs/git/ca-bundle.crt"
+          cp git/scripting/git-admin.sp "$sm/scripting/"
+          cp git/scripting/include/git.inc "$sm/scripting/include/"
+          cp git/LICENSE.txt git/licenses/GPLv2.txt git/licenses/GPLv3.txt "$sm/licenses/git/"
+          cp deps/src/libgit2/COPYING "$sm/licenses/git/libgit2.txt"
+          cp deps/src/mbedtls/LICENSE "$sm/licenses/git/mbedtls.txt"
+          (cd stage && 7z a -tzip -bso0 "../sm-git-$label-windows.zip" addons)
+          echo "Contents:"
+          find stage -type f | sort
+
+      - name: Upload the archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: sm-git-windows
+          path: sm-git-*-windows.zip
+          if-no-files-found: error
+
   release:
     name: Release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: build
+    needs: [build, build-windows]
     runs-on: ubuntu-22.04
     permissions:
       contents: write
@@ -215,11 +330,12 @@ jobs:
           fi
           echo "Version $version matches tag $tag"
 
-      - name: Download the archive
+      - name: Download the archives
         uses: actions/download-artifact@v4
         with:
           path: archives
-          name: sm-git-linux
+          pattern: sm-git-*
+          merge-multiple: true
 
       - name: Publish the release
         env:

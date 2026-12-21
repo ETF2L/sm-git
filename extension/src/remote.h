@@ -39,13 +39,21 @@ std::optional<std::string> ParseGamePath(const std::string &path);
 std::optional<std::string> PathBelow(const std::string &directory, const std::string &relative);
 
 /* Whether path names directory or a place below it, comparing the two as
- * written after resolving "." and ".." (no symlinks are followed). */
+ * written after resolving "." and ".." (no symlinks are followed); on
+ * Windows a backslash counts as "/" and case is ignored, as Windows does. */
 bool IsAtOrBelow(const std::string &path, const std::string &directory);
 
 /* Whether a single name of a tree entry is safe to create on disk: not
  * empty, ".", ".." or ".git" (in any case, which would plant a repository),
  * and without "/" or NUL. */
 bool IsSafeEntryName(const std::string &name);
+
+/* Whether Windows can hold a file or directory of this name: no device
+ * name (CON, PRN, AUX, NUL, CONIN$, CONOUT$, COM0 to COM9, LPT0 to LPT9 and
+ * COM or LPT with a superscript 1 to 3, in any case, also with an extension
+ * or trailing spaces), no control character or any of \ : * ? " < > |, and
+ * no trailing dot or space, which Windows would drop. */
+bool IsWindowsSafeName(const std::string &name);
 
 } // namespace smgit
 

@@ -55,7 +55,7 @@ enum GitStatus {
 	Git_OK = 0, /**< Success */
 	Git_NotCloned, /**< The repository is not (or no longer) on disk */
 	Git_NotFound, /**< No such revision, or no such path in the commit */
-	Git_Refused, /**< A URL that is not accepted, a fetch of a repository whose stored remote URL is no longer accepted, a destination inside the root or leading out of the game directory, a write-out of a path with a file or directory named "*.git-tmp", or a repository with unsafe file names or directories nested deeper than 64 levels */
+	Git_Refused, /**< A URL that is not accepted, a fetch of a repository whose stored remote URL is no longer accepted, a destination inside the root or leading out of the game directory, a write-out of a path with a file or directory named "*.git-tmp" (on Windows also with a name Windows cannot hold, or of files differing only in case), or a repository with unsafe file names or directories nested deeper than 64 levels */
 	Git_Network, /**< The remote could not be reached, answered wrongly or redirected to another host or scheme */
 	Git_Timeout, /**< The remote took too long */
 	Git_TooLarge, /**< Beyond the repository size cap, a remote with more than 10000 branches and tags, a file larger than maxBytes or than a write-out takes, a directory whose files together are, or a directory listing beyond 100000 entries */
@@ -295,7 +295,11 @@ methodmap GitRepo < Handle {
 	 * onto the destination, unless the destination already has that content.
 	 * Missing directories are created. The temp file, "<dest>.git-tmp", is
 	 * created anew, never through a symlink, so a dest with a file or
-	 * directory whose name ends in ".git-tmp" ends with Git_Refused.
+	 * directory whose name ends in ".git-tmp" ends with Git_Refused. On
+	 * Windows so does a dest with a part Windows cannot hold as a name
+	 * ("con.cfg", "a:b", a trailing dot), and a file in use there, such as a
+	 * loaded extension, is moved aside to "<dest>.git-old-XXXXXX" and
+	 * deleted once it is free.
 	 *
 	 * @param path       The file in the repository.
 	 * @param dest       The file on the server, relative to the game directory.
@@ -321,7 +325,9 @@ methodmap GitRepo < Handle {
 	 * stay so. Nothing is written when the files together are larger than
 	 * the repository size cap, or the directory has more than 100000 entries
 	 * (Git_TooLarge), or destDir or a path of rev or oldRev there has a file
-	 * or directory whose name ends in ".git-tmp" (Git_Refused).
+	 * or directory whose name ends in ".git-tmp" (Git_Refused). On Windows
+	 * also when one has a part Windows cannot hold as a name, or two files of
+	 * rev differ only in case (Git_Refused).
 	 *
 	 * @param path       The directory in the repository, "" for all of it.
 	 * @param destDir    The directory on the server, relative to the game directory.
@@ -337,7 +343,8 @@ methodmap GitRepo < Handle {
 	/**
 	 * Tells whether a file on the server has the content of a file at a
 	 * revision. The file is checked like a write-out's dest (Git_Refused
-	 * inside the root or, through a symlink, outside the game directory); a
+	 * inside the root, through a symlink outside the game directory, or on
+	 * Windows with a name Windows cannot hold); a
 	 * symlink or anything else but a regular file there is
 	 * GitFile_Different, never followed or read.
 	 *

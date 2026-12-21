@@ -81,7 +81,7 @@ void OnOpened(GitStatus status, GitRepo repo, bool cloned, const char[] error, a
 | `Git_OK` | Success. |
 | `Git_NotCloned` | The repository is not on disk, or no longer. |
 | `Git_NotFound` | No such revision, or no such path in the commit. For a file: also a path that is a directory or a symlink. |
-| `Git_Refused` | Not allowed. A URL that is not accepted, also a stored one at a fetch ([URL rules](#remote-urls)). A destination inside the root or out of `tf/`. A `*.git-tmp` part in a write-out. Unsafe names or too deep directories in a listing ([refused content](#refused-repository-content)). |
+| `Git_Refused` | Not allowed. A URL that is not accepted, also a stored one at a fetch ([URL rules](#remote-urls)). A destination inside the root or out of `tf/`. A `*.git-tmp` part in a write-out. On Windows a name Windows cannot hold, or files differing only in case, in a write-out ([Windows](#windows)). Unsafe names or too deep directories in a listing ([refused content](#refused-repository-content)). |
 | `Git_Network` | The remote could not be reached, answered wrongly, failed the certificate check (private CA: `ca_file` in [admin.md](admin.md#settings)), or redirected to another host or scheme. |
 | `Git_Timeout` | The remote took too long. See `connect_timeout` and `stall_timeout` in [admin.md](admin.md#settings). |
 | `Git_TooLarge` | Beyond a [limit](#limits): the size cap, 10000 refs, `maxBytes`, a listing or directory too large. |
@@ -111,7 +111,8 @@ Redirects are followed only on the same host (another path or port). See [admin.
 
 A URL is normalized: host in lower case, without a trailing `/` and without `.git`. The path keeps its case.
 `https://github.com/Owner/Repo` and `https://github.com/owner/repo` are two repositories and two clones, although most
-hosts serve both. Write a remote's URL the same way everywhere.
+hosts serve both. Write a remote's URL the same way everywhere. On Windows, whose file names ignore case, both share one
+clone on disk.
 
 | Written | `GetUrl` | `GetName` |
 |---|---|---|
@@ -449,7 +450,8 @@ int GetName(char[] buffer, int maxlength)    // "github.com/owner/name"
 ```
 
 - `GetUrl`: the normalized remote URL, without `.git`. The same text `Git_OnRefChanged` gives.
-- `GetName`: `<host>[:<port>]/<path>`, the repository's place below the root without `.git`.
+- `GetName`: `<host>[:<port>]/<path>`, the repository's place below the root without `.git`. On Windows that directory
+  has `_` for the `:` before a port (`<host>_<port>/<path>.git`); the name keeps the `:`.
 - Both return the bytes written. Native error: an invalid handle.
 
 ## `Git_ListRepositories`
@@ -579,8 +581,8 @@ The repositories below the root.
 
 - Destinations are relative to `tf/` and cannot leave it.
 - Nothing is written or deleted inside the root, so one repository's content cannot change another repository.
-- Both bounds are checked where the destination's directory really leads, symlinks resolved. A symlink below `tf/`
-  that leads out of it, or into the root, is refused (`Git_Refused`), never followed.
+- Both bounds are checked where the destination's directory really leads, symlinks resolved (on Windows junctions
+  too). A symlink below `tf/` that leads out of it, or into the root, is refused (`Git_Refused`), never followed.
 
 ### How
 
@@ -590,7 +592,10 @@ The repositories below the root.
 - A file that already has the content is left alone. Only a regular file can have it: a symlink there is replaced,
   never followed.
 - An empty directory at a file's destination is removed and replaced by the file.
-- Files get mode 0644, executable files 0755.
+- Files get mode 0644, executable files 0755 (on Linux; Windows has no modes).
+- On Windows, a file in use that Windows will not replace or delete, such as a loaded extension, is moved aside to
+  `<file>.git-old-XXXXXX` (hidden) first. The write-out succeeds; the leftover is deleted once it is free. See
+  [admin.md](admin.md#windows).
 - Symlinks and submodules of the repository are not written.
 
 ### The `.git-tmp` names
@@ -609,6 +614,19 @@ or trip over `a.git-tmp`. So `Git_Refused`, before anything is touched, for:
 - directories nested deeper than 64 levels, counted from the listed directory.
 
 `WriteFile`, `ReadFile` and `CompareFile` look up one path and do not check the rest of the tree.
+
+### Windows
+
+On Windows a write-out also ends with `Git_Refused`, before anything is touched, for:
+
+- a destination, or a file of `rev` or `oldRev` in a `WriteDir`, with a part Windows cannot hold as a name: a device
+  name (`CON`, `PRN`, `AUX`, `NUL`, `CONIN$`, `CONOUT$`, `COM0` to `COM9`, `LPT0` to `LPT9`, `COM` or `LPT` with a
+  superscript 1 to 3), in any case, also with an extension (`nul.txt`) or trailing spaces; a control character or
+  any of `\ : * ? " < > |`; a dot or space at the end;
+- a `WriteDir` where two files of `rev` differ only in case, which Windows takes for one name.
+
+The same holds for a `CompareFile` target. The bounds (`tf/`, the root) are compared without case, as Windows does.
+`ListTree` and `ReadFile` are not affected; Linux refuses none of these names.
 
 ### Size
 

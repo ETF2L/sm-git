@@ -1,6 +1,8 @@
 /* Copyright 2026 ETF2L Contributors, Dave */
 #include "repo.h"
 
+#include "files.h"
+#include "leftovers.h"
 #include "root.h"
 #include "serverlog.h"
 
@@ -8,12 +10,9 @@
 #include <mbedtls/sha1.h>
 
 #include <errno.h>
-#include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
-#include <sys/stat.h>
-#include <unistd.h>
 
 #include <algorithm>
 #include <chrono>
@@ -158,6 +157,51 @@ Result<Nothing> RefuseWriteTempName(const std::string &path)
 {
 	return Fail<Nothing>(Status::Refused, "\"" + path + "\" has a part ending in \"" + kWriteTempSuffix +
 	                                      "\", the name of the write-out's temp files");
+}
+
+/* On Windows, why a write-out may not use the path: a part Windows cannot
+ * hold as a name. Refused on Windows only; Linux holds every such name. */
+Result<Nothing> CheckWindowsNames(const std::string &path)
+{
+	if (!kIsWindows)
+		return {};
+	for (size_t start = 0; start <= path.size();) {
+		size_t end = path.find('/', start);
+		std::string part = path.substr(start, (end == std::string::npos ? path.size() : end) - start);
+		if (!IsWindowsSafeName(part))
+			return Fail<Nothing>(Status::Refused, "\"" + path + "\" has the part \"" + part +
+			                                      "\", which Windows cannot hold as a name");
+		if (end == std::string::npos)
+			break;
+		start = end + 1;
+	}
+	return {};
+}
+
+/* On Windows, why the files of a WriteDir may not be written: two of them
+ * differ only in case, so they would be the same file there. */
+template <typename Files>
+Result<Nothing> CheckCaseCollisions(const Files &files)
+{
+	if (!kIsWindows)
+		return {};
+	std::map<std::string, std::string> byFolded;
+	for (const auto &[relativePath, entry] : files) {
+		auto [found, isNew] = byFolded.emplace(FoldedForComparison(relativePath), entry.path);
+		if (!isNew)
+			return Fail<Nothing>(Status::Refused, "\"" + found->second + "\" and \"" + entry.path +
+			                                      "\" differ only in case, which Windows takes for the same name");
+	}
+	return {};
+}
+
+/* Deletes what earlier write-outs moved aside and is free by now. */
+void DeleteFreedLeftovers(const WritePolicy &policy)
+{
+	if (policy.leftoverList.empty())
+		return;
+	for (const std::string &deleted : DeleteLeftovers(policy.leftoverList))
+		NoteForLog(LogLevel::Message, "Deleted the leftover ", deleted.c_str());
 }
 
 RepositoryPtr OpenRepository(const std::string &path)
@@ -350,35 +394,10 @@ Result<std::map<std::string, TreeEntry>> FilesBelow(git_repository *repository, 
 	return Ok(std::move(files));
 }
 
-bool FileExists(const std::string &file)
-{
-	struct stat info;
-	return lstat(file.c_str(), &info) == 0;
-}
-
-/* A file descriptor, closed when it goes out of scope. */
-class FileDescriptor {
-public:
-	explicit FileDescriptor(int fd) : m_fd(fd) {}
-	~FileDescriptor()
-	{
-		if (m_fd >= 0)
-			close(m_fd);
-	}
-	FileDescriptor(const FileDescriptor &) = delete;
-	FileDescriptor &operator=(const FileDescriptor &) = delete;
-
-	bool isOpen() const { return m_fd >= 0; }
-	int get() const { return m_fd; }
-
-private:
-	int m_fd;
-};
-
-/* The git blob id of the size bytes the descriptor reads, the SHA-1 of
- * "blob <size>", a NUL and the content, read in pieces; none when it reads
+/* The git blob id of the size bytes the file reads, the SHA-1 of "blob
+ * <size>", a NUL and the content, read in pieces; none when it reads
  * another number of bytes. */
-std::optional<git_oid> HashBlobFrom(int fd, uint64_t size)
+std::optional<git_oid> HashBlobFrom(File &file, uint64_t size)
 {
 	mbedtls_sha1_context sha;
 	mbedtls_sha1_init(&sha);
@@ -391,15 +410,13 @@ std::optional<git_oid> HashBlobFrom(int fd, uint64_t size)
 	std::vector<unsigned char> chunk(kHashChunkBytes);
 	uint64_t remaining = size;
 	for (;;) {
-		ssize_t got = read(fd, chunk.data(), chunk.size());
-		if (got < 0 && errno == EINTR)
-			continue;
-		if (got < 0 || static_cast<uint64_t>(got) > remaining)
+		std::optional<size_t> got = file.Read(chunk.data(), chunk.size());
+		if (!got || *got > remaining)
 			return std::nullopt;
-		if (got == 0)
+		if (*got == 0)
 			break;
-		remaining -= static_cast<uint64_t>(got);
-		if (mbedtls_sha1_update(&sha, chunk.data(), static_cast<size_t>(got)) != 0)
+		remaining -= *got;
+		if (mbedtls_sha1_update(&sha, chunk.data(), *got) != 0)
 			return std::nullopt;
 	}
 	unsigned char digest[GIT_OID_SHA1_SIZE];
@@ -411,55 +428,30 @@ std::optional<git_oid> HashBlobFrom(int fd, uint64_t size)
 }
 
 /* Whether the local file is a regular file with exactly the blob's
- * content. A symlink at file is not followed and a FIFO not waited on:
+ * content. A link at file is not followed and a FIFO not waited on:
  * anything but a regular file counts as other content. */
 bool HasContentOf(const std::string &file, const git_oid *blobId, uint64_t blobSize)
 {
-	FileDescriptor in(open(file.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
-	if (!in.isOpen())
+	std::optional<RegularFile> in = OpenRegularFile(file);
+	if (!in || in->size != blobSize)
 		return false;
-	struct stat info;
-	if (fstat(in.get(), &info) != 0 || !S_ISREG(info.st_mode) || static_cast<uint64_t>(info.st_size) != blobSize)
-		return false;
-	std::optional<git_oid> fileId = HashBlobFrom(in.get(), blobSize);
+	std::optional<git_oid> fileId = HashBlobFrom(in->file, blobSize);
 	return fileId && git_oid_equal(&*fileId, blobId) != 0;
 }
 
-std::string ErrnoText()
+/* Notes a file a write-out had to move aside, for deletion once it is
+ * free. */
+void NoteSetAside(const std::string &file, const std::string &leftover, const WritePolicy &policy)
 {
-	return strerror(errno);
-}
-
-/* Creates the temp file of a write-out anew. Whatever has its name, a temp
- * file a crash left or a symlink planted there, is unlinked, which never
- * follows a symlink, and the file is only created when nothing took the
- * name in between. */
-int CreateWriteTemp(const std::string &temp)
-{
-	unlink(temp.c_str());
-	return open(temp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-}
-
-/* Writes all size bytes; 0, or the errno of the write that failed. */
-int WriteAll(int fd, const char *data, size_t size)
-{
-	while (size > 0) {
-		ssize_t written = write(fd, data, size);
-		if (written < 0 && errno == EINTR)
-			continue;
-		if (written < 0)
-			return errno;
-		if (written == 0)
-			return EIO;
-		data += written;
-		size -= static_cast<size_t>(written);
-	}
-	return 0;
+	if (!policy.leftoverList.empty())
+		NoteLeftover(policy.leftoverList, leftover);
+	NoteForLog(LogLevel::Message, "Moved the open file ",
+	           (file + " aside to " + leftover + "; it is deleted once it is free").c_str());
 }
 
 /* Writes the blob to the file through a temp file next to it. */
 Result<Nothing> WriteBlobTo(git_repository *repository, const git_oid *blobId, bool isExecutable,
-                            const std::string &file)
+                            const std::string &file, const WritePolicy &policy)
 {
 	git_blob *blob = nullptr;
 	if (git_blob_lookup(&blob, repository, blobId) < 0)
@@ -467,33 +459,34 @@ Result<Nothing> WriteBlobTo(git_repository *repository, const git_oid *blobId, b
 	BlobPtr blobOwner(blob);
 
 	std::error_code failure;
-	fs::create_directories(fs::path(file).parent_path(), failure);
+	fs::create_directories(PathOf(file).parent_path(), failure);
 	if (failure)
 		return Fail<Nothing>(Status::Failed, "cannot create the directory of " + file + ": " + failure.message());
 
 	std::string temp = file + kWriteTempSuffix;
-	int out = CreateWriteTemp(temp);
-	if (out < 0)
-		return Fail<Nothing>(Status::Failed, "cannot create " + temp + ": " + ErrnoText());
+	File out = CreateFileAnew(temp, failure);
+	if (failure)
+		return Fail<Nothing>(Status::Failed, "cannot create " + temp + ": " + failure.message());
 	size_t size = static_cast<size_t>(git_blob_rawsize(blob));
-	/* The reason is taken from errno right after the call that failed,
-	 * before any other call can change it. */
-	int writeError = WriteAll(out, static_cast<const char *>(git_blob_rawcontent(blob)), size);
-	if (writeError == 0 && fchmod(out, isExecutable ? 0755 : 0644) != 0)
-		writeError = errno;
-	if (close(out) != 0 && writeError == 0)
-		writeError = errno;
-	if (writeError == 0) {
+	failure = out.WriteAll(git_blob_rawcontent(blob), size);
+	if (!failure)
+		failure = out.SetExecutable(isExecutable);
+	std::error_code closeFailure = out.Close();
+	if (!failure)
+		failure = closeFailure;
+	if (!failure) {
 		/* A directory whose files the repository dropped may be left where
-		 * the file goes; rmdir only takes it when it is empty. */
-		rmdir(file.c_str());
-		if (rename(temp.c_str(), file.c_str()) != 0)
-			writeError = errno;
+		 * the file goes; it only goes when it is empty. */
+		RemoveEmptyDirectory(file);
+		Replacement moved = MoveOnto(temp, file);
+		failure = moved.failure;
+		if (moved.leftover)
+			NoteSetAside(file, *moved.leftover, policy);
 	}
-	if (writeError == 0)
+	if (!failure)
 		return {};
-	unlink(temp.c_str());
-	return Fail<Nothing>(Status::Failed, "cannot write " + file + ": " + strerror(writeError));
+	Unlink(temp);
+	return Fail<Nothing>(Status::Failed, "cannot write " + file + ": " + failure.message());
 }
 
 /* Why a write-out may not touch the destination; OK when it may. The
@@ -502,11 +495,11 @@ Result<Nothing> WriteBlobTo(git_repository *repository, const git_oid *blobId, b
  * replaced or deleted, not written through. */
 Result<Nothing> CheckDestination(const Destination &destination, const WritePolicy &policy)
 {
-	fs::path file(destination.absolute);
-	Result<std::string> directory = CanonicalPath(file.parent_path().string());
+	fs::path file = PathOf(destination.absolute);
+	Result<std::string> directory = CanonicalPath(TextOf(file.parent_path()));
 	if (!directory.ok())
 		return FailLike<Nothing>(directory);
-	std::string place = directory.value + "/" + file.filename().string();
+	std::string place = directory.value + "/" + TextOf(file.filename());
 	if (!IsAtOrBelow(place, policy.gameDirectory))
 		return Fail<Nothing>(Status::Refused, destination.display + " leads out of the game directory");
 	if (IsAtOrBelow(place, policy.protectedRoot))
@@ -531,7 +524,7 @@ Result<Nothing> SyncFile(git_repository *repository, const TreeEntry &source, co
 	if (HasContentOf(destination.absolute, &blobId, source.size))
 		return {};
 
-	Result<Nothing> written = WriteBlobTo(repository, &blobId, source.isExecutable, destination.absolute);
+	Result<Nothing> written = WriteBlobTo(repository, &blobId, source.isExecutable, destination.absolute, policy);
 	if (!written.ok())
 		return written;
 	changes.push_back(Change{destination.display, ChangeKind::Written});
@@ -604,7 +597,8 @@ uint64_t DirectorySize(const std::string &directory)
 {
 	uint64_t total = 0;
 	std::error_code failure;
-	for (fs::recursive_directory_iterator it(directory, failure), end; !failure && it != end; it.increment(failure)) {
+	for (fs::recursive_directory_iterator it(PathOf(directory), failure), end; !failure && it != end;
+	     it.increment(failure)) {
 		std::error_code sizeFailure;
 		if (it->is_regular_file(sizeFailure)) {
 			uint64_t size = it->file_size(sizeFailure);
@@ -847,14 +841,7 @@ Result<Nothing> SyncWithRemote(git_repository *repository, const std::string &pa
 void RemoveDirectory(const std::string &directory)
 {
 	std::error_code ignored;
-	fs::remove_all(directory, ignored);
-}
-
-/* When a file or directory was last changed; 0 when that is unknown. */
-time_t ModifiedTime(const std::string &path)
-{
-	struct stat info;
-	return lstat(path.c_str(), &info) == 0 ? info.st_mtime : 0;
+	fs::remove_all(PathOf(directory), ignored);
 }
 
 /* When a clone temp directory last grew: the newest change of the
@@ -865,8 +852,8 @@ time_t LastActivityOfClone(const std::string &directory)
 	std::string packs = directory + "/objects/pack";
 	time_t newest = std::max(ModifiedTime(directory), ModifiedTime(packs));
 	std::error_code failure;
-	for (fs::directory_iterator it(packs, failure), end; !failure && it != end; it.increment(failure))
-		newest = std::max(newest, ModifiedTime(it->path().string()));
+	for (fs::directory_iterator it(PathOf(packs), failure), end; !failure && it != end; it.increment(failure))
+		newest = std::max(newest, ModifiedTime(TextOf(it->path())));
 	return newest;
 }
 
@@ -879,7 +866,7 @@ bool IsOlderThan(time_t modified, std::chrono::seconds age)
 void RemoveLeftover(const std::string &path, SweepReport &report)
 {
 	std::error_code failure;
-	fs::remove_all(path, failure);
+	fs::remove_all(PathOf(path), failure);
 	if (failure)
 		report.problems.push_back("cannot delete " + path + ": " + failure.message());
 	else
@@ -933,9 +920,7 @@ RepositoryInfo DescribeRepository(git_repository *repository, const std::string 
 	info.headBranch = refs.headBranch;
 	info.headSha = refs.headSha;
 
-	struct stat fetchHead;
-	if (stat((path + "/FETCH_HEAD").c_str(), &fetchHead) == 0)
-		info.fetchTime = static_cast<int64_t>(fetchHead.st_mtime);
+	info.fetchTime = static_cast<int64_t>(ModifiedTime(path + "/FETCH_HEAD"));
 	return info;
 }
 
@@ -999,6 +984,10 @@ std::string Initialize(const Config &config, const std::string &caBundle)
 		git_libgit2_opts(GIT_OPT_SET_SEARCH_PATH, level, "");
 	/* A shared root may belong to another user. */
 	git_libgit2_opts(GIT_OPT_SET_OWNER_VALIDATION, 0);
+	/* Files libgit2 has open may be renamed and deleted by other servers
+	 * sharing the root, as on Linux: FILE_SHARE_READ, _WRITE and _DELETE. */
+	if (kIsWindows)
+		git_libgit2_opts(GIT_OPT_SET_WINDOWS_SHAREMODE, static_cast<unsigned long>(0x1 | 0x2 | 0x4));
 	git_libgit2_opts(GIT_OPT_SET_SERVER_CONNECT_TIMEOUT, config.connectTimeout * 1000);
 	git_libgit2_opts(GIT_OPT_SET_SERVER_TIMEOUT, config.stallTimeout * 1000);
 	/* What a remote sends may not make the indexer allocate beyond the size
@@ -1024,10 +1013,12 @@ void Shutdown()
 Result<std::string> CanonicalPath(const std::string &path)
 {
 	std::error_code failure;
-	std::string canonical = fs::weakly_canonical(fs::path(path), failure).string();
+	fs::path resolved = fs::weakly_canonical(PathOf(path), failure);
 	if (failure)
 		return Fail<std::string>(Status::Failed, "cannot resolve " + path + ": " + failure.message());
-	while (canonical.size() > 1 && canonical.back() == '/')
+	std::string canonical = TextOf(resolved);
+	std::string top = TextOf(resolved.root_path());
+	while (canonical.size() > top.size() && canonical.back() == '/')
 		canonical.pop_back();
 	return Ok(canonical);
 }
@@ -1040,8 +1031,17 @@ bool IsLockExistsMessage(const std::string &message)
 		return true;
 	/* This one follows every failed exclusive create of a lock file, with
 	 * the reason after it: only "File exists" is another process's lock. */
-	return message.find("failed to create locked file") != std::string::npos &&
-	       message.find(strerror(EEXIST)) != std::string::npos;
+	const char created[] = "failed to create locked file '";
+	size_t start = message.find(created);
+	if (start == std::string::npos)
+		return false;
+	if (!kIsWindows)
+		return message.find(strerror(EEXIST)) != std::string::npos;
+	/* Windows tells the reason in the system's language: the lock file the
+	 * message names counts instead. */
+	start += sizeof(created) - 1;
+	size_t end = message.find('\'', start);
+	return end != std::string::npos && PathExists(message.substr(start, end - start));
 }
 
 bool IsWatchableRef(const std::string &ref)
@@ -1063,7 +1063,7 @@ Result<Nothing> Clone(const std::string &path, const Remote &remote, uint64_t ma
                       const std::atomic<bool> &abort)
 {
 	std::error_code failure;
-	fs::create_directories(fs::path(path).parent_path(), failure);
+	fs::create_directories(PathOf(path).parent_path(), failure);
 	if (failure)
 		return Fail<Nothing>(Status::Failed, "cannot create the directory of " + path + ": " + failure.message());
 
@@ -1082,13 +1082,13 @@ Result<Nothing> Clone(const std::string &path, const Remote &remote, uint64_t ma
 		return synced;
 	}
 
-	if (rename(temp.c_str(), path.c_str()) == 0)
+	std::error_code moveFailure = RenameDirectory(temp, path);
+	if (!moveFailure)
 		return {};
-	std::string reason = ErrnoText();
 	RemoveDirectory(temp);
 	if (Exists(path))
 		return {};
-	return Fail<Nothing>(Status::Failed, "cannot move the clone to " + path + ": " + reason);
+	return Fail<Nothing>(Status::Failed, "cannot move the clone to " + path + ": " + moveFailure.message());
 }
 
 Result<FetchReport> Fetch(const std::string &path, uint64_t maxBytes, const std::atomic<bool> &abort)
@@ -1265,6 +1265,10 @@ Result<std::vector<Change>> WriteFile(const std::string &path, const std::string
 	using Changes = std::vector<Change>;
 	if (HasWriteTempName(destination.display))
 		return FailLike<Changes>(RefuseWriteTempName(destination.display));
+	Result<Nothing> named = CheckWindowsNames(destination.display);
+	if (!named.ok())
+		return FailLike<Changes>(named);
+	DeleteFreedLeftovers(policy);
 	RepositoryPtr repository = OpenRepository(path);
 	if (!repository)
 		return NotCloned<Changes>(path);
@@ -1318,12 +1322,21 @@ Result<std::vector<Change>> WriteDir(const std::string &path, const std::string 
 
 	if (HasWriteTempName(destination.display))
 		return FailLike<Changes>(RefuseWriteTempName(destination.display));
+	Result<Nothing> destinationNamed = CheckWindowsNames(destination.display);
+	if (!destinationNamed.ok())
+		return FailLike<Changes>(destinationNamed);
 	for (const Files *named : {&files.value, &oldFiles}) {
 		for (const auto &[relativePath, entry] : *named) {
 			if (HasWriteTempName(relativePath))
 				return FailLike<Changes>(RefuseWriteTempName(entry.path));
+			Result<Nothing> windowsNamed = CheckWindowsNames(relativePath);
+			if (!windowsNamed.ok())
+				return FailLike<Changes>(windowsNamed);
 		}
 	}
+	Result<Nothing> distinct = CheckCaseCollisions(files.value);
+	if (!distinct.ok())
+		return FailLike<Changes>(distinct);
 
 	uint64_t totalBytes = 0;
 	for (const auto &[relativePath, entry] : files.value)
@@ -1332,6 +1345,7 @@ Result<std::vector<Change>> WriteDir(const std::string &path, const std::string 
 		return Fail<Changes>(Status::TooLarge, "the files of \"" + repoPath + "\" have " + std::to_string(totalBytes) +
 		                                       " bytes together, more than a write-out takes");
 
+	DeleteFreedLeftovers(policy);
 	Changes changes;
 	for (const auto &[relativePath, entry] : oldFiles) {
 		if (files.value.count(relativePath))
@@ -1342,12 +1356,16 @@ Result<std::vector<Change>> WriteDir(const std::string &path, const std::string 
 			return FailWithChanges(allowed, std::move(changes));
 		/* The temp file of a write-out of it that a crash cut short goes
 		 * with it; no later write-out of the file would replace it. */
-		unlink((gone.absolute + kWriteTempSuffix).c_str());
-		if (!FileExists(gone.absolute))
+		Unlink(gone.absolute + kWriteTempSuffix);
+		if (!PathExists(gone.absolute))
 			continue;
-		if (unlink(gone.absolute.c_str()) != 0)
-			return FailWithChanges(Fail<Nothing>(Status::Failed, "cannot delete " + gone.absolute + ": " + ErrnoText()),
-			                       std::move(changes));
+		Replacement deleted = DeleteOrSetAside(gone.absolute);
+		if (deleted.failure)
+			return FailWithChanges(
+				Fail<Nothing>(Status::Failed, "cannot delete " + gone.absolute + ": " + deleted.failure.message()),
+				std::move(changes));
+		if (deleted.leftover)
+			NoteSetAside(gone.absolute, *deleted.leftover, policy);
 		changes.push_back(Change{gone.display, ChangeKind::Deleted});
 	}
 	for (const auto &[relativePath, entry] : files.value) {
@@ -1361,6 +1379,9 @@ Result<std::vector<Change>> WriteDir(const std::string &path, const std::string 
 Result<FileState> CompareFile(const std::string &path, const std::string &rev, const std::string &repoPath,
                               const Destination &localFile, const WritePolicy &policy)
 {
+	Result<Nothing> named = CheckWindowsNames(localFile.display);
+	if (!named.ok())
+		return FailLike<FileState>(named);
 	Result<Nothing> allowed = CheckDestination(localFile, policy);
 	if (!allowed.ok())
 		return FailLike<FileState>(allowed);
@@ -1378,7 +1399,7 @@ Result<FileState> CompareFile(const std::string &path, const std::string &rev, c
 	Result<uint64_t> size = BlobSize(repository.get(), id);
 	if (!size.ok())
 		return FailLike<FileState>(size);
-	if (!FileExists(localFile.absolute))
+	if (!PathExists(localFile.absolute))
 		return Ok(FileState::Missing);
 	return Ok(HasContentOf(localFile.absolute, id, size.value) ? FileState::Same : FileState::Different);
 }
@@ -1395,19 +1416,19 @@ Result<Nothing> Remove(const std::string &path)
 	if (!doomed.ok())
 		return FailLike<Nothing>(doomed);
 	std::string moved = RemovedRepositoryIn(doomed.value);
-	if (rename(path.c_str(), moved.c_str()) != 0) {
-		int failure = errno;
-		rmdir(doomed.value.c_str());
-		if (failure == ENOENT)
+	std::error_code moveFailure = RenameDirectory(path, moved);
+	if (moveFailure) {
+		RemoveEmptyDirectory(doomed.value);
+		if (moveFailure == std::errc::no_such_file_or_directory)
 			return NotCloned<Nothing>(path);
-		return Fail<Nothing>(Status::Failed, "cannot move " + path + " out of the way: " + strerror(failure));
+		return Fail<Nothing>(Status::Failed, "cannot move " + path + " out of the way: " + moveFailure.message());
 	}
 
 	/* Another server's sweep may delete it at the same time. */
 	std::error_code failure;
-	fs::remove_all(doomed.value, failure);
+	fs::remove_all(PathOf(doomed.value), failure);
 	std::error_code ignored;
-	if (failure && fs::exists(doomed.value, ignored))
+	if (failure && fs::exists(PathOf(doomed.value), ignored))
 		return Fail<Nothing>(Status::Failed, "the repository is gone, but not all of " + doomed.value +
 		                                     " could be deleted (" + failure.message() +
 		                                     "); the rest is deleted when the extension loads next");
@@ -1421,7 +1442,7 @@ Result<std::vector<RepositoryInfo>> ListRepositories(const std::string &root)
 	std::error_code failure;
 	/* Opened once without skipping: an unreadable root is a failure, not an
 	 * empty one. Below it, directories that cannot be read are skipped. */
-	fs::directory_iterator top(root, failure);
+	fs::directory_iterator top(PathOf(root), failure);
 	if (failure == std::errc::no_such_file_or_directory)
 		return Ok(std::move(repositories));
 	if (failure)
@@ -1444,9 +1465,9 @@ std::vector<std::string> RemoveStaleLocks(const std::string &path, std::chrono::
 {
 	std::vector<std::string> removed;
 	auto removeWhenStale = [&](const fs::path &file) {
-		std::string name = file.string();
+		std::string name = TextOf(file);
 		time_t modified = ModifiedTime(name);
-		if (!EndsWith(name, kLockSuffix) || !IsOlderThan(modified, maxAge) || unlink(name.c_str()) != 0)
+		if (!EndsWith(name, kLockSuffix) || !IsOlderThan(modified, maxAge) || Unlink(name))
 			return;
 		removed.push_back(name);
 		std::string minutes = std::to_string((time(nullptr) - modified) / 60);
@@ -1455,12 +1476,14 @@ std::vector<std::string> RemoveStaleLocks(const std::string &path, std::chrono::
 	};
 
 	std::error_code failure;
-	for (fs::directory_iterator it(path, failure), end; !failure && it != end; it.increment(failure)) {
+	for (fs::directory_iterator it(PathOf(path), failure), end; !failure && it != end; it.increment(failure)) {
 		std::error_code typeFailure;
 		if (it->is_regular_file(typeFailure))
 			removeWhenStale(it->path());
 	}
-	fs::recursive_directory_iterator refs(path + "/refs", fs::directory_options::skip_permission_denied, failure), end;
+	fs::recursive_directory_iterator refs(PathOf(path + "/refs"), fs::directory_options::skip_permission_denied,
+	                                      failure),
+		end;
 	for (; !failure && refs != end; refs.increment(failure)) {
 		std::error_code typeFailure;
 		if (refs->is_regular_file(typeFailure))

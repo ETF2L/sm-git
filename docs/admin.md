@@ -14,32 +14,36 @@ Contents:
 - [Unloading](#unloading)
 - [A repository only grows](#a-repository-only-grows)
 - [Logs](#logs)
+- [Windows](#windows)
 
 ## Install
 
-Unpack the release archive `sm-git-v<version>-linux.tar.gz` into the game folder (for Team Fortress 2 `tf/`). It
-carries the settings as `configs/git.cfg.example`, so unpacking it over an installed version never overwrites the
-server's own `configs/git.cfg`. On a new server, rename the example to `git.cfg` to change settings; without a
-`git.cfg` the defaults apply:
+Unpack the release archive into the game folder (for Team Fortress 2 `tf/`): `sm-git-v<version>-linux.tar.gz` on
+Linux, `sm-git-v<version>-windows.zip` on Windows. It carries the settings as `configs/git.cfg.example`, so unpacking
+it over an installed version never overwrites the server's own `configs/git.cfg`. On a new server, rename the example
+to `git.cfg` to change settings; without a `git.cfg` the defaults apply:
 
 ```
 tar -xzf sm-git-v<version>-linux.tar.gz -C <game folder>/tf
 cp -n <game folder>/tf/addons/sourcemod/configs/git.cfg.example <game folder>/tf/addons/sourcemod/configs/git.cfg
 ```
 
+On Windows, unpack the zip into `tf\` with any zip tool and copy `git.cfg.example` to `git.cfg` the same way, unless
+the server has one.
+
 The files:
 
 | File | What |
 |---|---|
-| `extensions/git.ext.so` | The extension, 32-bit. |
-| `extensions/x64/git.ext.so` | The extension, 64-bit. |
+| `extensions/git.ext.so`, on Windows `extensions/git.ext.dll` | The extension, 32-bit (`srcds.exe` on Windows). |
+| `extensions/x64/git.ext.so`, on Windows `extensions/x64/git.ext.dll` | The extension, 64-bit (`srcds_win64.exe`). |
 | `plugins/git-admin.smx` | The `sm_git` command. Optional. |
 | `configs/git.cfg.example` | The settings, with their defaults. |
 | `configs/git/ca-bundle.crt` | Mozilla's CA certificates. Required. |
 | `scripting/` | `git.inc` and `git-admin.sp`. |
 | `licenses/git/` | sm-git's license and the license texts of libgit2 and Mbed TLS. |
 
-- SourceMod 1.12, Linux.
+- SourceMod 1.12, Linux or Windows. What differs on Windows is in [Windows](#windows).
 - The server needs neither git nor OpenSSL: libgit2 1.9.7 and Mbed TLS 3.6.7 are linked in.
 - A plugin that includes `<git>` loads the extension by itself.
 
@@ -61,7 +65,7 @@ The files:
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `root` | `""` | Where the repositories are kept. Relative to the game directory (`tf/`), or absolute. Empty: `addons/sourcemod/data/git`. |
+| `root` | `""` | Where the repositories are kept. Relative to the game directory (`tf/`), or absolute (on Windows with a drive, `"D:\\git"`). Empty: `addons/sourcemod/data/git`. |
 | `ca_file` | `""` | A PEM file of CA certificates trusted besides the shipped bundle, for git servers with a private CA. Relative to `tf/`, or absolute. A missing or unreadable file keeps the extension from loading. |
 | `watch_interval` | `300` | Seconds between the fetches of a watch that names no interval. Below 60 is raised to 60. |
 | `connect_timeout` | `10` | Seconds to reach a remote. 1 to 3600. |
@@ -185,6 +189,7 @@ A server that crashes or is killed mid-work leaves nothing that blocks the other
 | A clone | `<name>.git+tmp-XXXXXX` | At an extension load, if it has not grown for over an hour by then. A younger one waits for a later load. |
 | A ref update or download | lock files in the repository | By the next ref update or download that waits five seconds for a lock in vain. It deletes the lock files older than ten minutes, in the repository's top directory and below `refs/`, and tries once more. |
 | A write-out | `<file>.git-tmp` | Replaced by the next write-out that changes that file. Deleted with the file when a `WriteDir` with `oldRev` deletes it. |
+| Windows: a file a write-out replaced or deleted while it was open | `<file>.git-old-XXXXXX`, hidden | Once it is free: at the next write-out or extension load. See [Windows](#windows). |
 
 - The cleanup at load runs on a worker thread, not the game thread.
 - Each deletion is logged.
@@ -227,8 +232,32 @@ The extension logs to SourceMod's logs. Among its messages:
 |---|---|
 | `Deleted the leftover <path>` | message |
 | `Deleted the stale lock file <path> ...` | message |
+| `Moved the open file <path> aside to <leftover>; it is deleted once it is free` (Windows) | message |
 | `Cleaning up the root: <problem>` | error |
 | `Polling <name> failed: <reason>` | error |
 | `Delivering a result failed: <reason>` | error |
 | `a task ended with an exception and no answer: <reason>` | error |
 | `a finished task was dropped: out of memory` | error |
+
+## Windows
+
+The extension behaves the same on Windows, with the same API, settings and rules. Where Windows differs:
+
+- Write-outs refuse names Windows cannot hold, before anything is written: device names (`con`, `prn`, `aux`, `nul`,
+  `com0` to `com9`, `lpt0` to `lpt9`, also with an extension such as `nul.txt`), names with `\ : * ? " < > |` or a
+  control character, and names ending in a dot or a space. A `WriteDir` whose files differ only in case is refused as
+  well. Listing and reading such files works. See [Write-out rules](reference.md#write-out-rules).
+- Paths ignore case, as Windows does: `CFG/server.cfg` is `cfg/server.cfg`, and the write-out bounds (`tf/`, the root)
+  are compared without case. Junctions count like symlinks.
+- A file in use cannot be replaced or deleted on Windows; a loaded extension is the common case. A write-out moves such
+  a file aside to `<file>.git-old-XXXXXX`, hidden, and puts the new one in its place; the server keeps running the old
+  one until it loads the new one. Each leftover is listed in `addons/sourcemod/data/git-leftovers.txt` and deleted
+  once it is free: at the next write-out or extension load. A file another program opened exclusively cannot be moved
+  either; that write-out ends with `Git_Failed` and Windows' reason.
+- A remote with a port is kept in the root as `<host>_<port>/<path>.git`, since Windows names cannot hold `:`.
+  `sm_git list` and `Git_ListRepositories` still show `<host>:<port>/<path>`. A root shared between a Linux and a
+  Windows server keeps such a remote twice.
+- Two URLs whose paths differ only in case (`github.com/Owner/Repo`, `github.com/owner/repo`) share one repository.
+- `Remove` renames the repository out of the way first. Windows may refuse that while another server sharing the root
+  has its files open in the middle of a fetch or a read; the removal then ends with `Git_Failed` and can be tried
+  again.

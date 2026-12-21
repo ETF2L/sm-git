@@ -8,7 +8,7 @@ commit into the game directory and watches branches for new commits. The `git-ad
 It is made for plugins that keep a server's plugins, extensions and configs in step with a repository: watch a branch,
 see what changed, write out only that. It never pushes.
 
-For SourceMod 1.12 on Linux, x86 and x86_64.
+For SourceMod 1.12 on Linux and Windows, x86 and x86_64.
 
 ## Example
 
@@ -108,44 +108,55 @@ See [Limits](docs/reference.md#limits).
 
 ## Installing
 
-Unpack the release archive `sm-git-v<version>-linux.tar.gz` into the game folder; on a new server rename
-`configs/git.cfg.example` to `configs/git.cfg`, or leave it out for the defaults. The files, the commands and the
-settings are in [admin.md](docs/admin.md#install).
+Unpack the release archive `sm-git-v<version>-linux.tar.gz` (Linux) or `sm-git-v<version>-windows.zip` (Windows) into
+the game folder; on a new server rename `configs/git.cfg.example` to `configs/git.cfg`, or leave it out for the
+defaults. The files, the commands and the settings are in [admin.md](docs/admin.md#install), and what differs on
+Windows in [admin.md](docs/admin.md#windows).
 
 ## Building
 
-`.github/workflows/ci.yml` builds the extension for both architectures and the plugin on an Ubuntu 22.04 runner and
-is the reference for a local build:
+`.github/workflows/ci.yml` builds the extension for both architectures and the plugin on an Ubuntu 22.04 runner
+(clang) and on a Windows Server 2022 runner (MSVC 2022), and is the reference for a local build:
 
-1. `deps/fetch.py <dir>` downloads libgit2, Mbed TLS, the CA bundle and CMake at the versions `deps/deps.json` pins
-   and checks each against its SHA-256.
-2. `deps/build-deps.sh <x86|x86_64> <dir> <prefix>` builds the static libraries for one architecture, with clang and
-   that CMake on the `PATH`.
-3. AMBuild builds the extension and the unit tests against a pinned SourceMod commit (`SOURCEMOD_COMMIT`), with clang:
+1. `deps/fetch.py <dir>` downloads libgit2, Mbed TLS, the CA bundle and CMake (the release for the build host, Linux or
+   Windows) at the versions `deps/deps.json` pins and checks each against its SHA-256.
+2. `deps/build-deps.sh <x86|x86_64> <dir> <prefix>` builds the static libraries for one architecture, with that CMake
+   on the `PATH`: with clang on Linux, with MSVC and the static C runtime on Windows, where it runs in Git Bash. On
+   Windows it builds libgit2 from a copy whose `common.h` no longer marks the functions for export, so the
+   extension's DLL exports only SourceMod's entry point.
+3. AMBuild builds the extension and the unit tests against a pinned SourceMod commit (`SOURCEMOD_COMMIT`), with clang
+   on Linux and MSVC on Windows, which AMBuild finds by itself:
 
    ```
    python extension/configure.py --enable-optimize --targets=x86,x86_64 --sm-path=<sourcemod> --deps-path=<prefixes>
    ambuild
    ```
 
-It runs the unit tests of both architectures, checks that the binaries export only `GetSMExtAPI` and need at most
-glibc 2.35, compiles `git-admin.sp` with the spcomp of a pinned SourceMod build (`SOURCEMOD_DROP`) and packs
-`sm-git-<label>-linux.tar.gz`, laid out like a game folder:
+Each job runs the unit tests of both architectures, checks that the binaries export only `GetSMExtAPI` (on Linux also
+that they need at most glibc 2.35), compiles `git-admin.sp` with the spcomp of a pinned SourceMod build
+(`SOURCEMOD_DROP`, `SOURCEMOD_DROP_WINDOWS`) and packs `sm-git-<label>-linux.tar.gz` or `sm-git-<label>-windows.zip`,
+laid out like a game folder:
 
-- `extensions/git.ext.so`, `extensions/x64/git.ext.so`
+- `extensions/git.ext.so`, `extensions/x64/git.ext.so` (Windows: `git.ext.dll`)
 - `plugins/git-admin.smx`
 - `configs/git.cfg.example`, `configs/git/ca-bundle.crt`
 - `scripting/`
 - `licenses/git/`
 
 The settings come as `git.cfg.example`, so unpacking the archive never overwrites a server's own `git.cfg`. For a
-pushed `v*` tag it publishes the archive as a GitHub release of `etf2l/sm-git`, after checking the tag against
-`SMEXT_CONF_VERSION` in `extension/src/smsdk_config.h`. Before the archive is uploaded, sm-runner's setup and test
-actions (`davenonymous/sm-runner/setup@v0` and `test@v0`) run the SourcePawn tests against the packed extension and
-plugin with both `smrunner` and `smrunner64`; a failing test fails the job, so no release is published. A separate job
-checks `scripting/` and `tests/` with pawncritic and `pawntidy --check`.
+pushed `v*` tag, once both jobs passed, it publishes both archives as a GitHub release of `etf2l/sm-git`, after
+checking the tag against `SMEXT_CONF_VERSION` in `extension/src/smsdk_config.h`. Before the Linux archive is uploaded,
+sm-runner's setup and test actions (`davenonymous/sm-runner/setup@v0` and `test@v0`) run the SourcePawn tests against
+the packed extension and plugin with both `smrunner` and `smrunner64`; a failing test fails the job, so no release is
+published. sm-runner runs on Linux only, so the Windows job runs the unit tests but not the SourcePawn tests. A
+separate job checks `scripting/` and `tests/` with pawncritic and `pawntidy --check`.
 
 ### Tests
+
+The unit tests (`extension/tests/tests.cpp`) test the core without SourceMod, on both systems:
+`git-tests-<arch> <CA bundle>`. They build their fixtures with git in bash; on Windows they need Git for Windows' bash
+first on the `PATH`, and replace the Linux tests of symlinks and file modes with tests of names Windows refuses,
+junctions and replacing a loaded DLL.
 
 The SourcePawn tests run under [sm-runner](https://github.com/davenonymous/sm-runner)'s smrunner, a simulated server:
 

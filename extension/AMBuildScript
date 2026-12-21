@@ -1,11 +1,11 @@
 # vim: set sts=2 ts=8 sw=2 tw=99 et ft=python:
 # Copyright 2026 ETF2L Contributors, Dave
 #
-# Builds git.ext.so for every target architecture, and the unit tests as a
-# program per architecture. The extension uses no engine or Metamod API, so
-# it is one binary for every game. libgit2 and Mbed TLS come prebuilt per
-# architecture from --deps-path. Compiler settings follow SourceMod's own
-# AMBuildScript for Linux extensions.
+# Builds git.ext.so (Linux, clang) or git.ext.dll (Windows, MSVC) for every
+# target architecture, and the unit tests as a program per architecture. The
+# extension uses no engine or Metamod API, so it is one binary for every
+# game. libgit2 and Mbed TLS come prebuilt per architecture from
+# --deps-path. Compiler settings follow SourceMod's own AMBuildScript.
 import os
 
 def Normalize(path):
@@ -30,9 +30,21 @@ class ExtensionConfig(object):
   def configure_cxx(self, cxx):
     if builder.options.opt == '1':
       cxx.defines += ['NDEBUG']
-      cxx.cflags += ['-O3']
     if builder.options.debug == '1':
       cxx.defines += ['DEBUG', '_DEBUG']
+    if cxx.like('msvc'):
+      self.configure_msvc(cxx)
+    else:
+      self.configure_linux(cxx)
+    cxx.includes += [
+      os.path.join(builder.sourcePath, 'src'),
+      os.path.join(self.deps_root, cxx.target.arch, 'include'),
+    ]
+
+  def configure_linux(self, cxx):
+    if builder.options.opt == '1':
+      cxx.cflags += ['-O3']
+    if builder.options.debug == '1':
       cxx.cflags += ['-g3']
     cxx.defines += ['HAVE_STDINT_H', 'GNUC', 'LINUX', '_LINUX', 'POSIX', '_FILE_OFFSET_BITS=64']
     cxx.cflags += ['-pipe', '-fno-strict-aliasing', '-Wall', '-Werror', '-fvisibility=hidden', '-msse',
@@ -41,23 +53,39 @@ class ExtensionConfig(object):
                      '-fvisibility-inlines-hidden', '-Wno-unused-parameter',
                      '-Wno-implicit-exception-spec-mismatch']
     cxx.linkflags += ['-lm', '-static-libstdc++', '-lpthread', '-lrt']
-    cxx.includes += [
-      os.path.join(builder.sourcePath, 'src'),
-      os.path.join(self.deps_root, cxx.target.arch, 'include'),
-    ]
+
+  # The static C runtime, as SourceMod's own Windows binaries and the
+  # libraries of deps/build-deps.sh have it; the system libraries libgit2 and
+  # Mbed TLS call.
+  def configure_msvc(self, cxx):
+    if builder.options.opt == '1':
+      cxx.cflags += ['/Ox', '/Zo']
+      cxx.linkflags += ['/OPT:REF', '/OPT:ICF']
+    if builder.options.debug == '1':
+      cxx.cflags += ['/Od', '/RTC1']
+    cxx.defines += ['WIN32', '_WINDOWS', '_CRT_SECURE_NO_DEPRECATE', '_CRT_SECURE_NO_WARNINGS',
+                    '_CRT_NONSTDC_NO_DEPRECATE', '_ITERATOR_DEBUG_LEVEL=0']
+    cxx.cflags += ['/W3', '/WX', '/MT', '/Z7', '/utf-8', '/wd4244', '/wd4267']
+    cxx.cxxflags += ['/std:c++17', '/EHsc', '/Zc:__cplusplus', '/TP']
+    cxx.linkflags += ['/DEBUG', 'kernel32.lib', 'user32.lib', 'advapi32.lib', 'ws2_32.lib', 'bcrypt.lib',
+                      'crypt32.lib', 'rpcrt4.lib', 'ole32.lib', 'secur32.lib']
 
   # Everything that does not know SourceMod, shared by the extension and its
-  # tests.
-  def core_sources(self):
+  # tests, with the file calls of the target's system.
+  def core_sources(self, compiler):
+    files = 'files_win32.cpp' if compiler.target.platform == 'windows' else 'files_posix.cpp'
     return [os.path.join(builder.sourcePath, 'src', name)
-            for name in ['config.cpp', 'remote.cpp', 'repo.cpp', 'root.cpp', 'serverlog.cpp', 'watches.cpp',
-                         'worker.cpp']]
+            for name in ['config.cpp', 'leftovers.cpp', 'remote.cpp', 'repo.cpp', 'root.cpp', 'serverlog.cpp',
+                         'watches.cpp', 'worker.cpp', files]]
 
   # libgit2 before the Mbed TLS libraries it needs.
   def link_git(self, binary):
     lib = os.path.join(self.deps_root, binary.compiler.target.arch, 'lib')
-    binary.compiler.postlink += [os.path.join(lib, name)
-                                 for name in ['libgit2.a', 'libmbedtls.a', 'libmbedx509.a', 'libmbedcrypto.a']]
+    if binary.compiler.target.platform == 'windows':
+      names = ['git2.lib', 'mbedtls.lib', 'mbedx509.lib', 'mbedcrypto.lib']
+    else:
+      names = ['libgit2.a', 'libmbedtls.a', 'libmbedx509.a', 'libmbedcrypto.a']
+    binary.compiler.postlink += [os.path.join(lib, name) for name in names]
 
   def configure_extension(self, binary):
     compiler = binary.compiler
@@ -70,7 +98,10 @@ class ExtensionConfig(object):
     ]
     binary.sources += [os.path.join(self.sm_root, 'public', 'smsdk_ext.cpp')]
     self.link_git(binary)
-    # Only SourceMod's entry point leaves the library.
+    # Only SourceMod's entry point leaves the library: on Windows the one
+    # function marked for export, on Linux by the version script.
+    if compiler.target.platform == 'windows':
+      return
     compiler.linkflags += [
       '-Wl,--exclude-libs,ALL',
       '-Wl,--version-script=' + os.path.join(builder.sourcePath, 'exports.map'),

@@ -2,7 +2,8 @@
  *
  * The names below the root, the convention that lets several servers share
  * it without roles: the repository of a
- * remote is <host>/<path>.git, and next to it are the temp directories of
+ * remote is <host>/<path>.git (on Windows with "_" for the ":" before a
+ * port, which Windows names cannot hold), and next to it are the temp directories of
  * its clones (<host>/<path>.git+tmp-XXXXXX) and removals
  * (<host>/<path>.git+removing-XXXXXX), each with a random name no other
  * process can have taken. "+" is no character of a remote URL's path, so no

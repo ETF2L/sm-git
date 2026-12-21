@@ -1,9 +1,9 @@
 /* Copyright 2026 ETF2L Contributors, Dave */
 #include "root.h"
 
-#include <errno.h>
+#include "files.h"
+
 #include <string.h>
-#include <sys/stat.h>
 
 #include <filesystem>
 #include <random>
@@ -23,6 +23,11 @@ const int kUniqueLength = 6;
 const int kUniqueAttempts = 100;
 const int kMaxRootDepth = 32;
 const size_t kRepositorySuffixLength = sizeof(kRepositorySuffix) - 1;
+/* What stands between host and port in a remote's name, and in its
+ * directory on Windows, where ":" cannot be part of a name. No host has
+ * "_", so the name is found back from the directory. */
+const char kPortSeparator = ':';
+const char kWindowsPortSeparator = '_';
 
 bool EndsWith(const std::string &text, const char *suffix)
 {
@@ -35,6 +40,17 @@ bool HasMark(const std::string &name, const char *mark)
 	return name.find(mark) != std::string::npos;
 }
 
+/* The first part of a name ("<host>[:<port>]/<path>") with the port
+ * separator from changed to to; the path has neither. */
+std::string WithPortSeparator(std::string name, char from, char to)
+{
+	size_t host = name.find('/');
+	size_t separator = name.find(from);
+	if (separator != std::string::npos && separator < host)
+		name[separator] = to;
+	return name;
+}
+
 /* A repository's path without its ".git", the start of the names of its
  * temp directories next to it. */
 std::string StemOf(const std::string &repositoryPath)
@@ -43,9 +59,8 @@ std::string StemOf(const std::string &repositoryPath)
 }
 
 /* Creates a new directory named prefix and six random characters, which no
- * other process or thread can have created as well: mkdir fails on a name
- * that exists, wherever the process runs. The mode follows the umask, as
- * for every other directory of the repository. */
+ * other process or thread can have created as well: creating a directory
+ * fails on a name that exists, wherever the process runs. */
 Result<std::string> CreateUniqueDirectory(const std::string &prefix)
 {
 	std::random_device random;
@@ -54,10 +69,11 @@ Result<std::string> CreateUniqueDirectory(const std::string &prefix)
 		std::string candidate = prefix;
 		for (int i = 0; i < kUniqueLength; i++)
 			candidate += kUniqueChars[pick(random)];
-		if (mkdir(candidate.c_str(), 0777) == 0)
+		std::error_code failure = CreateDirectoryExclusively(candidate);
+		if (!failure)
 			return Ok(candidate);
-		if (errno != EEXIST)
-			return Fail<std::string>(Status::Failed, "cannot create " + candidate + ": " + strerror(errno));
+		if (failure != std::errc::file_exists)
+			return Fail<std::string>(Status::Failed, "cannot create " + candidate + ": " + failure.message());
 	}
 	return Fail<std::string>(Status::Failed, "cannot find a free name for " + prefix + "XXXXXX");
 }
@@ -66,12 +82,15 @@ Result<std::string> CreateUniqueDirectory(const std::string &prefix)
 
 std::string RepositoryPath(const std::string &root, const Remote &remote)
 {
-	return root + "/" + remote.name + kRepositorySuffix;
+	std::string directory = kIsWindows ? WithPortSeparator(remote.name, kPortSeparator, kWindowsPortSeparator)
+	                                   : remote.name;
+	return root + "/" + directory + kRepositorySuffix;
 }
 
 std::string RepositoryNameAt(const std::string &root, const std::string &path)
 {
-	return path.substr(root.size() + 1, path.size() - root.size() - 1 - kRepositorySuffixLength);
+	std::string name = path.substr(root.size() + 1, path.size() - root.size() - 1 - kRepositorySuffixLength);
+	return kIsWindows ? WithPortSeparator(name, kWindowsPortSeparator, kPortSeparator) : name;
 }
 
 RootEntryKind ClassifyRootEntry(const std::string &name)
@@ -103,12 +122,12 @@ std::string RemovedRepositoryIn(const std::string &removalDirectory)
 std::error_code WalkRoot(const std::string &root, const std::function<void(const RootEntry &)> &visit)
 {
 	std::error_code failure;
-	fs::recursive_directory_iterator it(root, fs::directory_options::skip_permission_denied, failure), end;
+	fs::recursive_directory_iterator it(PathOf(root), fs::directory_options::skip_permission_denied, failure), end;
 	for (; !failure && it != end; it.increment(failure)) {
 		std::error_code typeFailure;
 		if (!it->is_directory(typeFailure))
 			continue;
-		RootEntryKind kind = ClassifyRootEntry(it->path().filename().string());
+		RootEntryKind kind = ClassifyRootEntry(TextOf(it->path().filename()));
 		if (kind == RootEntryKind::Directory) {
 			if (it.depth() >= kMaxRootDepth)
 				it.disable_recursion_pending();
@@ -116,7 +135,7 @@ std::error_code WalkRoot(const std::string &root, const std::function<void(const
 		}
 		/* Before the visit, which may delete it. */
 		it.disable_recursion_pending();
-		visit(RootEntry{kind, it->path().string()});
+		visit(RootEntry{kind, TextOf(it->path())});
 	}
 	return failure;
 }

@@ -1,8 +1,10 @@
 /* Copyright 2026 ETF2L Contributors, Dave */
 #include "remote.h"
 
+#include "files.h"
+
 #include <ctype.h>
-#include <strings.h>
+#include <string.h>
 
 #include <filesystem>
 
@@ -15,6 +17,14 @@ namespace fs = std::filesystem;
 const char kScheme[] = "https://";
 const char kGitDirectoryName[] = ".git";
 const size_t kSchemeLength = sizeof(kScheme) - 1;
+/* What Windows takes for a device wherever it stands in a path, also with
+ * an extension: "nul.txt" is NUL. */
+const char *const kWindowsDeviceNames[] = {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"};
+/* Followed by a digit, or a superscript one, two or three in UTF-8. */
+const char *const kWindowsNumberedDevices[] = {"COM", "LPT"};
+const char *const kWindowsDeviceNumbers[] = {"0", "1", "2", "3", "4", "5", "6", "7", "8", "9",
+                                             "\xC2\xB9", "\xC2\xB2", "\xC2\xB3"};
+const char kWindowsForbiddenChars[] = "\\:*?\"<>|";
 
 bool IsHostChar(char c)
 {
@@ -31,13 +41,47 @@ bool EndsWith(const std::string &text, const std::string &suffix)
 	return text.size() >= suffix.size() && text.compare(text.size() - suffix.size(), suffix.size(), suffix) == 0;
 }
 
-/* The path with "." and ".." resolved and without a trailing slash. */
+bool EqualsIgnoringCase(const std::string &a, const char *b)
+{
+	size_t length = strlen(b);
+	if (a.size() != length)
+		return false;
+	for (size_t i = 0; i < length; i++) {
+		if (toupper(static_cast<unsigned char>(a[i])) != toupper(static_cast<unsigned char>(b[i])))
+			return false;
+	}
+	return true;
+}
+
+/* The path with "." and ".." resolved, "/" between its parts and without a
+ * trailing slash, unless it is the top of the file system ("/", "C:/"). */
 std::string NormalizedPath(const std::string &path)
 {
-	std::string normal = fs::path(path).lexically_normal().string();
-	while (normal.size() > 1 && normal.back() == '/')
+	fs::path normalPath = PathOf(path).lexically_normal();
+	std::string normal = TextOf(normalPath);
+	std::string top = TextOf(normalPath.root_path());
+	while (normal.size() > top.size() && normal.back() == '/')
 		normal.pop_back();
 	return normal;
+}
+
+/* Whether Windows takes the name for a device. */
+bool IsWindowsDeviceName(const std::string &name)
+{
+	std::string stem = name.substr(0, name.find('.'));
+	while (!stem.empty() && stem.back() == ' ')
+		stem.pop_back();
+	for (const char *device : kWindowsDeviceNames) {
+		if (EqualsIgnoringCase(stem, device))
+			return true;
+	}
+	for (const char *device : kWindowsNumberedDevices) {
+		for (const char *number : kWindowsDeviceNumbers) {
+			if (EqualsIgnoringCase(stem, (std::string(device) + number).c_str()))
+				return true;
+		}
+	}
+	return false;
 }
 
 /* "host" or "host:port", lower-cased; empty when it is neither. */
@@ -69,18 +113,29 @@ std::string ParseAuthority(const std::string &authority)
 
 bool IsSafeEntryName(const std::string &name)
 {
-	if (name.empty() || name == "." || name == ".." || strcasecmp(name.c_str(), kGitDirectoryName) == 0)
+	if (name.empty() || name == "." || name == ".." || EqualsIgnoringCase(name, kGitDirectoryName))
 		return false;
 	return name.find('/') == std::string::npos && name.find('\0') == std::string::npos;
 }
 
+bool IsWindowsSafeName(const std::string &name)
+{
+	if (name.empty() || name.back() == '.' || name.back() == ' ' || IsWindowsDeviceName(name))
+		return false;
+	for (char c : name) {
+		if (static_cast<unsigned char>(c) < 0x20 || strchr(kWindowsForbiddenChars, c))
+			return false;
+	}
+	return true;
+}
+
 bool IsAtOrBelow(const std::string &path, const std::string &directory)
 {
-	std::string place = NormalizedPath(path);
-	std::string bound = NormalizedPath(directory);
+	std::string place = FoldedForComparison(NormalizedPath(path));
+	std::string bound = FoldedForComparison(NormalizedPath(directory));
 	if (bound.empty() || place.compare(0, bound.size(), bound) != 0)
 		return false;
-	return place.size() == bound.size() || bound == "/" || place[bound.size()] == '/';
+	return place.size() == bound.size() || bound.back() == '/' || place[bound.size()] == '/';
 }
 
 std::optional<std::string> PathBelow(const std::string &directory, const std::string &relative)

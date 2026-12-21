@@ -1,6 +1,8 @@
 /* Copyright 2026 ETF2L Contributors, Dave */
 #include "extension.h"
 
+#include "files.h"
+#include "leftovers.h"
 #include "serverlog.h"
 
 #include <stdio.h>
@@ -21,12 +23,15 @@ const char kSettingsFile[] = "configs/git.cfg";
 const char kShippedCaBundle[] = "configs/git/ca-bundle.crt";
 const char kCombinedCaBundle[] = "data/git-ca-bundle.crt";
 const char kDefaultRoot[] = "data/git";
+const char kLeftoverList[] = "data/git-leftovers.txt";
 
 void OnGameFrame(bool simulating)
 {
 	g_Git.OnFrame();
 }
 
+/* A path below SourceMod's directory, for SourceMod and Mbed TLS, which
+ * take the system's encoding (the ANSI code page on Windows). */
 std::string SourceModPath(const char *relative)
 {
 	char buffer[PLATFORM_MAX_PATH];
@@ -34,15 +39,19 @@ std::string SourceModPath(const char *relative)
 	return buffer;
 }
 
-/* A path of the settings: absolute as it is, otherwise below the game
- * directory. */
+/* The same path in UTF-8, for the core. */
+std::string CoreSourceModPath(const char *relative)
+{
+	return smgit::FromSystemEncoding(SourceModPath(relative));
+}
+
+/* A path of the settings, in UTF-8 like the settings file: absolute ("/...",
+ * on Windows "C:\...") as it is, otherwise below the game directory. */
 std::string SettingsPath(const std::string &path)
 {
-	if (!path.empty() && path.front() == '/')
+	if (smgit::PathOf(path).is_absolute())
 		return path;
-	char buffer[PLATFORM_MAX_PATH];
-	smutils->BuildPath(Path_Game, buffer, sizeof(buffer), "%s", path.c_str());
-	return buffer;
+	return smgit::FromSystemEncoding(smutils->GetGamePath()) + "/" + path;
 }
 
 /* Collects the keys and values of the settings file's one section. */
@@ -76,11 +85,12 @@ bool FileExists(const std::string &file)
 	return std::ifstream(file).good();
 }
 
-/* Writes the content of both files, one after the other, to combined. */
+/* Writes the content of both files, one after the other, to combined; the
+ * second one's path is in UTF-8, the others in the system's encoding. */
 bool Concatenate(const std::string &first, const std::string &second, const std::string &combined)
 {
 	std::ifstream firstIn(first, std::ios::binary);
-	std::ifstream secondIn(second, std::ios::binary);
+	std::ifstream secondIn(smgit::PathOf(second), std::ios::binary);
 	if (!firstIn || !secondIn)
 		return false;
 	std::ofstream out(combined, std::ios::binary | std::ios::trunc);
@@ -205,25 +215,32 @@ bool GitExtension::LoadSettings(std::string &error)
  * them: resolved once, symlinks and all. */
 bool GitExtension::ResolveDirectories(std::string &error)
 {
-	std::string root = m_config.root.empty() ? SourceModPath(kDefaultRoot) : SettingsPath(m_config.root);
+	std::string root = m_config.root.empty() ? CoreSourceModPath(kDefaultRoot) : SettingsPath(m_config.root);
 	smgit::Result<std::string> canonicalRoot = smgit::CanonicalPath(root);
-	smgit::Result<std::string> canonicalGame = smgit::CanonicalPath(smutils->GetGamePath());
+	smgit::Result<std::string> canonicalGame =
+		smgit::CanonicalPath(smgit::FromSystemEncoding(smutils->GetGamePath()));
 	if (!canonicalRoot.ok() || !canonicalGame.ok()) {
 		error = canonicalRoot.ok() ? canonicalGame.error : canonicalRoot.error;
 		return false;
 	}
 	m_root = canonicalRoot.value;
 	m_gameDirectory = canonicalGame.value;
+	m_leftoverList = CoreSourceModPath(kLeftoverList);
 	return true;
 }
 
 /* Deletes what a crash of this or another server sharing the root left
- * there, on the local worker, ahead of any work of the plugins. */
+ * there, and the files write-outs of this server moved aside on Windows
+ * that are free by now, on the local worker, ahead of any work of the
+ * plugins. */
 void GitExtension::SweepLeftovers()
 {
 	std::string root = m_root;
-	m_local->Submit([root](const std::atomic<bool> &) -> smgit::Completion {
+	std::string leftoverList = m_leftoverList;
+	m_local->Submit([root, leftoverList](const std::atomic<bool> &) -> smgit::Completion {
 		smgit::SweepReport report = smgit::SweepLeftovers(root);
+		std::vector<std::string> freed = smgit::DeleteLeftovers(leftoverList);
+		report.removed.insert(report.removed.end(), freed.begin(), freed.end());
 		return [report] {
 			for (const std::string &removed : report.removed)
 				smutils->LogMessage(myself, "Deleted the leftover %s", removed.c_str());

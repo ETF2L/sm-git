@@ -108,6 +108,8 @@ struct WritePolicy {
 	std::string gameDirectory; /* nothing is written or deleted outside it */
 	std::string protectedRoot; /* nothing is written or deleted at or below it: the repositories' root */
 	uint64_t maxBytes;         /* a larger file, or files of one WriteDir larger together, are not written */
+	std::string leftoverList;  /* Windows: where files moved aside because they were open are listed (see
+	                            * leftovers.h); none when empty */
 };
 
 /* What SweepLeftovers deleted, and what it could not look at or delete. */
@@ -132,14 +134,17 @@ const char kHeadRef[] = "HEAD";
  * subdirectories, so a small repository can name very many paths. */
 const size_t kMaxTreeEntries = 100000;
 
-/* The path with symlinks resolved as far as it exists, without "." and
- * "..", and without a trailing slash. */
+/* The path with symlinks (on Windows also junctions) resolved as far as it
+ * exists, without "." and "..", without a trailing slash, and with "/"
+ * between its parts on both systems. */
 Result<std::string> CanonicalPath(const std::string &path);
 
 /* Whether a libgit2 error message tells that a lock file of another
  * process exists: "failed to lock file '...' for writing", or "failed to
- * create locked file '...'" with the reason "File exists". Other reasons
- * (no permission, a full or read-only disk) are no lock to wait for. */
+ * create locked file '...'" with the reason "File exists" (on Windows,
+ * whose reasons are in the system's language: when the file it names
+ * exists). Other reasons (no permission, a full or read-only disk) are no
+ * lock to wait for. */
 bool IsLockExistsMessage(const std::string &message);
 
 /* Whether a watch can follow ref: HEAD, or a name a branch or tag could
@@ -201,7 +206,9 @@ Result<std::string> ReadFile(const std::string &path, const std::string &rev, co
 /* Writes the file repoPath at rev to the destination, through a temp file
  * renamed onto it, unless the destination already has that content. The
  * temp file is created anew, never through a symlink. A destination with a
- * part ending in ".git-tmp", the temp files' name, is refused. The changes
+ * part ending in ".git-tmp", the temp files' name, is refused, and on
+ * Windows one with a part Windows cannot hold as a name. An open file
+ * Windows will not replace is moved aside (see MoveOnto). The changes
  * are in the value also when it failed (WriteDir may have changed files
  * before; WriteFile has none then). */
 Result<std::vector<Change>> WriteFile(const std::string &path, const std::string &rev,
@@ -213,14 +220,15 @@ Result<std::vector<Change>> WriteFile(const std::string &path, const std::string
  * files oldRev had in that directory and rev no longer has are deleted from
  * the destination first. Refused before anything is touched when the
  * destination or a path of either revision has a part (file or directory)
- * ending in ".git-tmp". */
+ * ending in ".git-tmp", and on Windows when one has a part Windows cannot
+ * hold as a name or two files of rev differ only in case. */
 Result<std::vector<Change>> WriteDir(const std::string &path, const std::string &rev,
                                      const std::string &repoPath, const Destination &destination,
                                      const std::string &oldRev, const WritePolicy &policy);
 
 /* Whether the local file has the content of the file repoPath at rev.
- * Refused where a write-out of it would be (out of the game directory or
- * into the root); a symlink or anything else but a regular file at
+ * Refused where a write-out of it would be (out of the game directory, into
+ * the root, a name Windows cannot hold); a symlink or anything else but a regular file at
  * localFile is Different, never followed or read. */
 Result<FileState> CompareFile(const std::string &path, const std::string &rev, const std::string &repoPath,
                               const Destination &localFile, const WritePolicy &policy);

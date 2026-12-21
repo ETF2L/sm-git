@@ -1,12 +1,16 @@
 /* Copyright 2026 ETF2L Contributors, Dave
  *
  * Unit tests of the core. They make their repositories with the git command
- * in a fresh directory below /tmp and exit non-zero when a check failed.
+ * in a fresh directory below the system's temp directory and exit non-zero
+ * when a check failed. Their fixture scripts run in bash: on Windows Git for
+ * Windows' bash, which must come first on the PATH, with its git and perl.
  * Cloning and fetching need an HTTPS server and are tested end to end on
  * the test server; the watches' schedule runs on a time the tests set.
  *
  * Usage: git-tests-<arch> <CA bundle> */
 #include "config.h"
+#include "files.h"
+#include "leftovers.h"
 #include "remote.h"
 #include "repo.h"
 #include "root.h"
@@ -14,17 +18,24 @@
 #include "watches.h"
 #include "worker.h"
 
-#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#else
+#include <signal.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 
 #include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <random>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -65,18 +76,18 @@ WritePolicy Policy(uint64_t maxBytes = 1024 * 1024)
 
 std::string ReadLocal(const std::string &path)
 {
-	std::ifstream in(path, std::ios::binary);
+	std::ifstream in(PathOf(path), std::ios::binary);
 	return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
 }
 
 void WriteLocal(const std::string &path, const std::string &content)
 {
-	std::ofstream(path, std::ios::binary) << content;
+	std::ofstream(PathOf(path), std::ios::binary) << content;
 }
 
 bool ExistsLocal(const std::string &path)
 {
-	return access(path.c_str(), F_OK) == 0;
+	return PathExists(path);
 }
 
 /* The names in a directory. */
@@ -84,8 +95,9 @@ std::vector<std::string> NamesIn(const std::string &directory)
 {
 	std::vector<std::string> names;
 	std::error_code failure;
-	for (std::filesystem::directory_iterator it(directory, failure), end; !failure && it != end; it.increment(failure))
-		names.push_back(it->path().filename().string());
+	for (std::filesystem::directory_iterator it(PathOf(directory), failure), end; !failure && it != end;
+	     it.increment(failure))
+		names.push_back(TextOf(it->path().filename()));
 	return names;
 }
 
@@ -94,9 +106,13 @@ bool Contains(const std::string &text, const std::string &part)
 	return text.find(part) != std::string::npos;
 }
 
+/* Runs the script with bash in the test directory, from a file there:
+ * Windows' command line would take its quotes apart. */
 void Shell(const std::string &script)
 {
-	std::string command = "set -e; cd '" + g_dir + "'; " + script;
+	std::string file = g_dir + "/fixture.sh";
+	WriteLocal(file, "set -e; cd '" + g_dir + "'; " + script + "\n");
+	std::string command = "bash \"" + file + "\"";
 	if (system(command.c_str()) != 0) {
 		fprintf(stderr, "fixture command failed: %s\n", script.c_str());
 		exit(2);
@@ -121,14 +137,18 @@ const char kTreeTools[] =
  *   second (main): plugins/a.txt changed, plugins/b.txt added, cfg/server.cfg deleted */
 void MakeFixture()
 {
+	/* The mode bit and the symlink go into the index directly, which git on
+	 * Windows would not take from the work tree. */
 	Shell("git init -q -b main work && cd work"
 	      " && git config user.name Tester && git config user.email tester@example.com"
+	      " && git config core.autocrlf false"
 	      " && mkdir plugins cfg && echo one > plugins/a.txt && echo cfg1 > cfg/server.cfg"
-	      " && printf '#!/bin/sh\\n' > run.sh && chmod +x run.sh && ln -s plugins/a.txt link"
-	      " && git add -A"
+	      " && printf '#!/bin/sh\\n' > run.sh"
+	      " && git add -A && git update-index --chmod=+x run.sh"
+	      " && git update-index --add --cacheinfo \"120000,$(printf plugins/a.txt | git hash-object -w --stdin),link\""
 	      " && GIT_AUTHOR_DATE=2026-01-01T00:00:00Z GIT_COMMITTER_DATE=2026-01-01T00:00:00Z git commit -q -m first"
 	      " && git tag v1"
-	      " && echo changed > plugins/a.txt && echo two > plugins/b.txt && git rm -q cfg/server.cfg && git add -A"
+	      " && echo changed > plugins/a.txt && echo two > plugins/b.txt && git rm -q cfg/server.cfg && git add plugins"
 	      " && GIT_AUTHOR_DATE=2026-02-01T00:00:00Z GIT_COMMITTER_DATE=2026-02-01T00:00:00Z"
 	      "    git commit -q -m 'second' -m 'with a body'"
 	      " && mkdir -p ../root/example.com/team"
@@ -179,6 +199,13 @@ void TestGamePaths()
 	CHECK(!PathBelow("/game", "a/../../x").has_value());
 	CHECK(IsAtOrBelow("/game", "/game") && IsAtOrBelow("/game/./a", "/game/") && IsAtOrBelow("/a", "/"));
 	CHECK(!IsAtOrBelow("/gamex", "/game") && !IsAtOrBelow("/game/../x", "/game"));
+
+	/* Windows ignores case and takes "\\" for "/", so the bounds do too. */
+	CHECK(IsAtOrBelow("C:/Game/TF/cfg", "c:\\game\\tf") == kIsWindows);
+	CHECK(!IsAtOrBelow("C:/game/tfx", "c:\\game\\tf") && !IsAtOrBelow("D:/game/tf", "C:/game/tf"));
+	CHECK(IsAtOrBelow("/GAME/cfg", "/game") == kIsWindows);
+	if (kIsWindows)
+		CHECK(IsAtOrBelow("C:/game/tf/a", "C:/") && !IsAtOrBelow("C:/game/tf/a", "C:/game/tf/a/b"));
 }
 
 void TestEntryNames()
@@ -187,6 +214,15 @@ void TestEntryNames()
 	      IsSafeEntryName("..\\x"));
 	for (const char *refused : {"", ".", "..", ".git", ".GIT", ".Git", "a/b"})
 		CHECK(!IsSafeEntryName(refused));
+
+	for (const char *held : {"a.txt", "console.cfg", "nul2", "com10", "lpt", "CONINx", "a b", ".gitignore",
+	                         "server.cfg.bak", "\xC3\xA4.cfg"})
+		CHECK(IsWindowsSafeName(held));
+	for (const char *refused : {"", "con", "CON.cfg", "nul.tar.gz", "Aux", "prn.txt", "com1", "COM9.log", "lpt0",
+	                            "com\xC2\xB9", "LPT\xC2\xB3.txt", "conin$", "CONOUT$.x", "nul .txt", "a:b",
+	                            "a\\b", "a*", "a?", "a\"b", "a<b", "a>b", "a|b", "tab\there", "dot.", "space ",
+	                            ".git."})
+		CHECK(!IsWindowsSafeName(refused));
 }
 
 /* Watches follow HEAD and names a branch or tag can have; anything that
@@ -347,7 +383,9 @@ void TestWriteFile()
 
 	Destination script{g_dir + "/out/file/run.sh", "file/run.sh"};
 	CHECK(WriteFile(g_repo, "main", "run.sh", script, Policy()).ok());
+#ifndef _WIN32
 	CHECK(access(script.absolute.c_str(), X_OK) == 0);
+#endif
 	CHECK(WriteFile(g_repo, "main", "plugins", dest, Policy()).status == Status::NotFound);
 
 	/* Not into the root, where it could change a repository, and not beyond
@@ -437,6 +475,7 @@ void TestDestinationSymlinks()
  * process may write files of at most 4 bytes meanwhile, so writing the 8 of
  * "changed\n" fails with EFBIG; SIGXFSZ, which would end the process, is
  * ignored. */
+#ifndef _WIN32
 void TestWriteErrors()
 {
 	struct rlimit before;
@@ -472,6 +511,7 @@ void TestWriteTempSymlink()
 	CHECK(lstat(dest.absolute.c_str(), &file) == 0 && S_ISREG(file.st_mode) && (file.st_mode & 0777) == 0644);
 	CHECK(!ExistsLocal(dest.absolute + ".git-tmp"));
 }
+#endif
 
 /* A file named like the write-out's temp files, in the repository or as a
  * destination, would be replaced by the temp file of its sibling: nothing
@@ -507,9 +547,9 @@ void TestUnsafeEntryNames()
 	      " && publish dot \"$(entry 100644 . $blob | maketree)\""
 	      " && config=$(entry 100644 config $blob | maketree)"
 	      " && publish dotgit \"$(entry 40000 .git $config | maketree)\""
-	      " && publish dotGIT \"$(entry 40000 .GIT $config | maketree)\"");
+	      " && publish dotgit-upper \"$(entry 40000 .GIT $config | maketree)\"");
 	Destination dest{g_dir + "/out/evil/inner", "evil/inner"};
-	for (const char *branch : {"dotdot", "dot", "dotgit", "dotGIT"}) {
+	for (const char *branch : {"dotdot", "dot", "dotgit", "dotgit-upper"}) {
 		CHECK(WriteDir(g_repo, branch, "", dest, "", Policy()).status == Status::Refused);
 		CHECK(ListTree(g_repo, branch, "", false).status == Status::Refused);
 	}
@@ -610,10 +650,11 @@ void TestCloneTemps()
 	std::string error;
 	std::optional<Remote> remote = ParseRemoteUrl("https://127.0.0.1:1/team/unreachable", error);
 	std::string path = RepositoryPath(g_dir + "/root", *remote);
-	Shell("mkdir -p 'root/127.0.0.1:1/team/unreachable.git+tmp-others'");
+	std::string team = TextOf(PathOf(path).parent_path());
+	Shell("mkdir -p '" + team + "/unreachable.git+tmp-others'");
 	std::atomic<bool> abort{false};
 	CHECK(!Clone(path, *remote, 1024 * 1024, abort).ok());
-	std::vector<std::string> names = NamesIn(g_dir + "/root/127.0.0.1:1/team");
+	std::vector<std::string> names = NamesIn(team);
 	CHECK(names.size() == 1 && names[0] == "unreachable.git+tmp-others");
 	CHECK(!Exists(path));
 }
@@ -629,7 +670,7 @@ void TestAbortedClone()
 	Result<Nothing> cloned = Clone(path, *remote, 1024 * 1024, abort);
 	CHECK(cloned.status == Status::Failed && Contains(cloned.error, "aborted"));
 	CHECK(!Exists(path));
-	std::vector<std::string> names = NamesIn(g_dir + "/root/127.0.0.1:1/team");
+	std::vector<std::string> names = NamesIn(TextOf(PathOf(path).parent_path()));
 	CHECK(names.size() == 1 && names[0] == "unreachable.git+tmp-others");
 }
 
@@ -638,11 +679,20 @@ void TestAbortedClone()
 void TestLockMessages()
 {
 	CHECK(IsLockExistsMessage("failed to lock file '/r/refs/heads/main.lock' for writing: "));
+	CHECK(!IsLockExistsMessage("unexpected http status code: 404"));
+	if (kIsWindows) {
+		/* The reason is in the system's language there: the lock file counts. */
+		std::string lock = g_dir + "/locked.lock";
+		WriteLocal(lock, "");
+		CHECK(IsLockExistsMessage("failed to create locked file '" + lock + "': Die Datei ist bereits vorhanden."));
+		CHECK(!IsLockExistsMessage("failed to create locked file '" + g_dir + "/free.lock': Zugriff verweigert"));
+		Unlink(lock);
+		return;
+	}
 	CHECK(IsLockExistsMessage("failed to create locked file '/r/shallow.lock': File exists"));
 	CHECK(!IsLockExistsMessage("failed to create locked file '/r/shallow.lock': Permission denied"));
 	CHECK(!IsLockExistsMessage("failed to create locked file '/r/shallow.lock': No space left on device"));
 	CHECK(!IsLockExistsMessage("failed to create locked file '/r/shallow.lock': Read-only file system"));
-	CHECK(!IsLockExistsMessage("unexpected http status code: 404"));
 }
 
 /* Lock files a crashed process left are deleted once they are old; fresh
@@ -659,7 +709,7 @@ void TestStaleLocks()
 	CHECK(ExistsLocal(g_repo + "/refs/heads/fresh.lock") && ExistsLocal(g_repo + "/description"));
 	std::vector<LogLine> lines = TakeLogLines();
 	CHECK(lines.size() == 2 && lines[0].level == LogLevel::Message && Contains(lines[0].text, ".lock"));
-	unlink((g_repo + "/refs/heads/fresh.lock").c_str());
+	Unlink(g_repo + "/refs/heads/fresh.lock");
 }
 
 /* What a crash left in the root: an interrupted removal goes always, a
@@ -698,6 +748,12 @@ void TestRootNames()
 	std::string path = RepositoryPath(root, *remote);
 	CHECK_EQUAL(RepositoryNameAt(root, path), "example.com/team/names");
 
+	/* Windows names cannot hold the ":" before a port. */
+	std::optional<Remote> ported = ParseRemoteUrl("https://example.com:8443/team/ported", error);
+	std::string portedPath = RepositoryPath(root, *ported);
+	CHECK_EQUAL(portedPath, root + (kIsWindows ? "/example.com_8443/team/ported.git" : "/example.com:8443/team/ported.git"));
+	CHECK_EQUAL(RepositoryNameAt(root, portedPath), "example.com:8443/team/ported");
+
 	Shell("mkdir -p names/example.com/team");
 	Result<std::string> temp = CreateCloneTemp(path);
 	Result<std::string> otherTemp = CreateCloneTemp(path);
@@ -707,8 +763,8 @@ void TestRootNames()
 	CHECK(temp.value.size() == (root + "/example.com/team/names.git+tmp-").size() + 6);
 	CHECK(removal.value.size() == (root + "/example.com/team/names.git+removing-").size() + 6);
 	CHECK(ExistsLocal(temp.value) && ExistsLocal(otherTemp.value) && ExistsLocal(removal.value));
-	CHECK(ClassifyRootEntry(std::filesystem::path(temp.value).filename()) == RootEntryKind::CloneTemp);
-	CHECK(ClassifyRootEntry(std::filesystem::path(removal.value).filename()) == RootEntryKind::Removal);
+	CHECK(ClassifyRootEntry(TextOf(PathOf(temp.value).filename())) == RootEntryKind::CloneTemp);
+	CHECK(ClassifyRootEntry(TextOf(PathOf(removal.value).filename())) == RootEntryKind::Removal);
 	CHECK_EQUAL(RemovedRepositoryIn(removal.value), removal.value + "/repository");
 	CHECK(!CreateCloneTemp(g_dir + "/no-such/dir/x.git").ok());
 }
@@ -743,7 +799,7 @@ void TestWalkRoot()
 	std::vector<std::string> deleted;
 	WalkRoot(g_dir + "/walk", [&deleted](const RootEntry &entry) {
 		std::error_code ignored;
-		std::filesystem::remove_all(entry.path, ignored);
+		std::filesystem::remove_all(PathOf(entry.path), ignored);
 		deleted.push_back(entry.path);
 	});
 	CHECK(deleted.size() == expected.size() && !ExistsLocal(g_dir + "/walk/host/a.git"));
@@ -978,6 +1034,120 @@ void TestWorker()
 	CHECK(ran.size() == 20 && worker.TakeCompletions().empty());
 }
 
+#ifdef _WIN32
+/* Names Windows cannot hold, as destinations or in the repository, and
+ * files that differ only in case: refused before anything is written. */
+void TestWindowsNames()
+{
+	Shell(std::string(kTreeTools) +
+	      " && publish devname \"$({ entry 100644 a $blob; entry 100644 nul.txt $blob; } | maketree)\""
+	      " && publish stream \"$({ entry 100644 a $blob; entry 100644 'a:b' $blob; } | maketree)\""
+	      " && publish cased \"$({ entry 100644 A.cfg $blob; entry 100644 a.cfg $blob; } | maketree)\"");
+	Destination dest{g_dir + "/out/winnames", "winnames"};
+	for (const char *branch : {"devname", "stream", "cased"}) {
+		Result<std::vector<Change>> refused = WriteDir(g_repo, branch, "", dest, "", Policy());
+		CHECK(refused.status == Status::Refused && refused.value.empty());
+		CHECK(!ExistsLocal(dest.absolute));
+	}
+	CHECK(Contains(WriteDir(g_repo, "cased", "", dest, "", Policy()).error, "differ only in case"));
+	CHECK(ListTree(g_repo, "devname", "", false).ok());
+
+	Destination device{g_dir + "/out/winnames/con.cfg", "winnames/con.cfg"};
+	CHECK(WriteFile(g_repo, "main", "plugins/a.txt", device, Policy()).status == Status::Refused);
+	Destination trailing{g_dir + "/out/winnames/a.cfg.", "winnames/a.cfg."};
+	CHECK(CompareFile(g_repo, "main", "plugins/a.txt", trailing, Policy()).status == Status::Refused);
+	CHECK(!ExistsLocal(dest.absolute));
+}
+
+/* A junction leads where it points, like a symlink on Linux: neither into
+ * the root nor out of the game directory (out/ here). Junctions need no
+ * privileges, unlike symlinks. */
+void TestWindowsJunction()
+{
+	Shell("mkdir -p out/junctions elsewhere-junction");
+	auto junction = [](const std::string &link, const std::string &target) {
+		std::string command = "mklink /J \"" + PathOf(g_dir + link).make_preferred().string() + "\" \"" +
+		                      PathOf(g_dir + target).make_preferred().string() + "\" >nul";
+		return system(command.c_str()) == 0;
+	};
+	CHECK(junction("/out/junctions/out", "/elsewhere-junction") && junction("/out/junctions/root", "/root"));
+	WritePolicy policy{CanonicalPath(g_dir + "/out").value, CanonicalPath(g_dir + "/root").value, 1024};
+	Destination outside{g_dir + "/out/junctions/out/planted.txt", "junctions/out/planted.txt"};
+	CHECK(WriteFile(g_repo, "main", "plugins/a.txt", outside, policy).status == Status::Refused);
+	CHECK(!ExistsLocal(g_dir + "/elsewhere-junction/planted.txt"));
+	Destination intoRoot{g_dir + "/out/junctions/root/planted.txt", "junctions/root/planted.txt"};
+	CHECK(WriteFile(g_repo, "main", "plugins/a.txt", intoRoot, policy).status == Status::Refused);
+	Destination upperCase{g_dir + "/OUT/Junctions/OUT/planted.txt", "Junctions/OUT/planted.txt"};
+	CHECK(WriteFile(g_repo, "main", "plugins/a.txt", upperCase, policy).status == Status::Refused);
+	CHECK(!ExistsLocal(g_dir + "/elsewhere-junction/planted.txt"));
+}
+
+/* A loaded library cannot be replaced or deleted on Windows, only renamed:
+ * the write-out moves it aside, lists it, and the leftover goes once the
+ * library is unloaded. The library is a copy of one of the system's. */
+void TestReplaceLoadedLibrary()
+{
+	wchar_t system[MAX_PATH];
+	CHECK(GetSystemDirectoryW(system, MAX_PATH) > 0);
+	Shell("mkdir -p out/loaded");
+	std::string library = g_dir + "/out/loaded/lib.dll";
+	std::error_code failure;
+	std::filesystem::copy_file(std::filesystem::path(system) / L"version.dll", PathOf(library), failure);
+	CHECK(!failure);
+	HMODULE loaded = LoadLibraryW(PathOf(library).c_str());
+	CHECK(loaded != nullptr);
+
+	WritePolicy policy = Policy();
+	policy.leftoverList = g_dir + "/leftovers.txt";
+	TakeLogLines();
+	Result<std::vector<Change>> written =
+		WriteFile(g_repo, "main", "plugins/a.txt", Destination{library, "loaded/lib.dll"}, policy);
+	CHECK(written.ok() && written.value.size() == 1);
+	CHECK_EQUAL(ReadLocal(library), "changed\n");
+	std::vector<std::string> names = NamesIn(g_dir + "/out/loaded");
+	CHECK(names.size() == 2);
+	std::string leftover;
+	for (const std::string &name : names) {
+		if (Contains(name, kLeftoverMark))
+			leftover = g_dir + "/out/loaded/" + name;
+	}
+	CHECK(!leftover.empty() && (GetFileAttributesW(PathOf(leftover).c_str()) & FILE_ATTRIBUTE_HIDDEN) != 0);
+	CHECK_EQUAL(ReadLocal(policy.leftoverList), leftover + "\n");
+	std::vector<LogLine> lines = TakeLogLines();
+	CHECK(lines.size() == 1 && Contains(lines[0].text, "aside"));
+
+	/* Deleting it while it is loaded moves it aside as well. */
+	std::string second = g_dir + "/out/loaded/second.dll";
+	std::filesystem::copy_file(std::filesystem::path(system) / L"version.dll", PathOf(second), failure);
+	HMODULE secondLoaded = LoadLibraryW(PathOf(second).c_str());
+	CHECK(secondLoaded != nullptr);
+	Replacement deleted = DeleteOrSetAside(second);
+	CHECK(!deleted.failure && deleted.leftover.has_value() && !ExistsLocal(second));
+	NoteLeftover(policy.leftoverList, *deleted.leftover);
+
+	CHECK(DeleteLeftovers(policy.leftoverList).empty());
+	CHECK(ExistsLocal(leftover) && ExistsLocal(policy.leftoverList));
+	FreeLibrary(loaded);
+	FreeLibrary(secondLoaded);
+	CHECK(DeleteLeftovers(policy.leftoverList).size() == 2);
+	CHECK(!ExistsLocal(leftover) && !ExistsLocal(*deleted.leftover) && !ExistsLocal(policy.leftoverList));
+}
+#endif
+
+/* A new directory below the system's temp directory, canonical, so that
+ * paths the core resolves compare equal with those the tests build. */
+std::string CreateTestDirectory()
+{
+	std::random_device random;
+	std::string base = TextOf(std::filesystem::temp_directory_path()) + "/git-tests-";
+	for (int attempt = 0; attempt < 100; attempt++) {
+		std::string candidate = base + std::to_string(random() % 1000000000);
+		if (!CreateDirectoryExclusively(candidate))
+			return CanonicalPath(candidate).value;
+	}
+	return {};
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -986,12 +1156,11 @@ int main(int argc, char **argv)
 		fprintf(stderr, "usage: %s <CA bundle>\n", argv[0]);
 		return 2;
 	}
-	char directory[] = "/tmp/git-tests-XXXXXX";
-	if (!mkdtemp(directory)) {
-		perror("mkdtemp");
+	g_dir = CreateTestDirectory();
+	if (g_dir.empty()) {
+		fprintf(stderr, "cannot create a test directory\n");
 		return 2;
 	}
-	g_dir = directory;
 
 	CHECK(!Initialize(Config{}, "/etc/hostname").empty());
 	std::string failure = Initialize(Config{}, argv[1]);
@@ -1014,14 +1183,22 @@ int main(int argc, char **argv)
 	TestReadFile();
 	TestWriteFile();
 	TestWriteDir();
+#ifdef _WIN32
+	TestWindowsNames();
+	TestWindowsJunction();
+	TestReplaceLoadedLibrary();
+#else
 	TestDestinationSymlinks();
 	TestWriteErrors();
 	TestWriteTempSymlink();
+#endif
 	TestWriteTempNames();
 	TestUnsafeEntryNames();
 	TestTreeBounds();
 	TestCompareFile();
+#ifndef _WIN32
 	TestCompareFileLinks();
+#endif
 	TestListAndRemove();
 	TestCloneTemps();
 	TestAbortedClone();
@@ -1039,9 +1216,10 @@ int main(int argc, char **argv)
 	TestExceptions();
 	Shutdown();
 
-	std::string cleanup = "rm -rf '" + g_dir + "'";
-	if (system(cleanup.c_str()) != 0)
-		fprintf(stderr, "could not remove %s\n", g_dir.c_str());
+	std::error_code cleanupFailure;
+	std::filesystem::remove_all(PathOf(g_dir), cleanupFailure);
+	if (cleanupFailure)
+		fprintf(stderr, "could not remove %s: %s\n", g_dir.c_str(), cleanupFailure.message().c_str());
 	if (g_failures > 0) {
 		fprintf(stderr, "%d check(s) failed\n", g_failures);
 		return 1;

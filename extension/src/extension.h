@@ -77,7 +77,7 @@ public:
 	/* What write-outs must not do on this server. */
 	smgit::WritePolicy WriteLimits() const
 	{
-		return smgit::WritePolicy{m_gameDirectory, m_root, m_config.maxRepositoryBytes};
+		return smgit::WritePolicy{m_gameDirectory, m_root, m_config.maxRepositoryBytes, m_leftoverList};
 	}
 	/* The one worker for everything that talks to remotes. It must stay the
 	 * only thread that does: Mbed TLS is built without its threading layer,
@@ -169,6 +169,7 @@ private:
 	smgit::Config m_config;
 	std::string m_root;
 	std::string m_gameDirectory;
+	std::string m_leftoverList;
 	bool m_isGitStarted = false;
 	std::unique_ptr<smgit::Worker> m_network;
 	std::unique_ptr<smgit::Worker> m_local;
