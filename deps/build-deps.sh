@@ -64,9 +64,13 @@ if [ "${platform}" = windows ]; then
 
   # libgit2 marks its functions dllexport even in a static library, so
   # git.ext.dll would export all of them: it is built from a copy without
-  # that, and the installed header matches it
+  # that, and the installed header matches it. Its tests/ stays behind: the
+  # build does not use it, and its fixtures hold symlinks Git Bash may not
+  # be allowed to create
   libgit2="$(cygpath -m "$(mktemp -d)")"
-  cp -a "${sources}/libgit2/." "${libgit2}/"
+  for entry in "${sources}/libgit2"/*; do
+    [ "$(basename "${entry}")" = tests ] || cp -a "${entry}" "${libgit2}/"
+  done
   header="${libgit2}/include/git2/common.h"
   exported='# define GIT_EXTERN(type) __declspec(dllexport) type __cdecl'
   if ! grep -qF "${exported}" "${header}"; then
